@@ -1,0 +1,35 @@
+# Build artifacts
+matmul
+lab01_serial/matmul
+*.o
+*.out
+*.exe
+
+# Generated matrix data (written by gen.py, never committed)
+*.txt
+!requirements.txt
+*.bin
+*.dat
+*.ppm
+A.txt
+B.txt
+C.txt
+metrics.txt
+
+# Generated directories
+data/
+data_test/
+
+# Python
+__pycache__/
+*.pyc
+*.pyo
+.venv/
+venv/
+labenv/
+
+# Editors / OS
+.DS_Store
+*.swp
+.idea/
+.vscode/
