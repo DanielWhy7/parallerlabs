@@ -6,38 +6,39 @@ and benchmarked on the same hardware.
 
 Student: Daniel Bikmetov · Samara University, group 6214-100503D
 
-## Lab index
+## Labs
 
-| # | Topic | Parallel technology | Status |
-|---|---|---|---|
-| 1 | Square matrix multiplication, serial baseline | none (`i-k-j`) | **done** |
-| 2 | Same kernel parallelised across threads | OpenMP | planned |
-| 3 | Same kernel across nodes (cluster `Sergey Korolev`) | MPI | planned |
-| 4 | Same kernel on GPU | CUDA | planned |
-| 5 | Stanford CS149 assignment | — | planned |
+| # | Topic | Parallel technology | Deadline | Report |
+|---|---|---|---|---|
+| 1 | Square matrix multiplication, serial baseline | none (`i-k-j`) | 2026-10-05 | [reports/lab01](reports/lab01/README.md) |
+| 2 | Same kernel across threads | OpenMP | 2026-10-15 | — |
+| 3 | Same kernel across nodes | MPI (`Sergey Korolev`) | 2026-11-10 | — |
+| 4 | Same kernel on GPU | CUDA | 2026-12-02 | — |
+| 5 | Stanford CS149 assignment | — | 2026-12-15 | — |
 
 ## Quick start
 
 Lab 1 needs a C++17 compiler and Python with NumPy and Matplotlib:
 
 ```bash
-cd lab01_serial
+cd src
 make                                      # -O3 -march=native -std=c++17
 python3 gen.py 800                        # writes A.txt and B.txt
 ./matmul A.txt B.txt C.txt                # prints N, time and GFLOP/s
 python3 verify.py A.txt B.txt C.txt       # compares against A @ B from NumPy
 ```
 
-Full measurement sweep and plot:
+Correctness suite and full measurement sweep:
 
 ```bash
-./bench.sh       # N = 200 ... 2000, writes results.csv
-python3 plot.py  # writes serial_perf.png
+cd src
+./test.sh        # N = 200, 400, 800, exits 0 when every size verifies
+./bench.sh       # N = 200 ... 2000, writes reports/lab01/results.csv
+python3 plot.py  # writes reports/lab01/serial_perf.png
 ```
 
-`gen.py`, `test.sh`, `bench.sh` and `plot.py` pick the first Python interpreter
-that can `import numpy`, so a virtualenv works without extra flags. Set `PY=` to
-override explicitly.
+The scripts pick the first Python interpreter that can `import numpy`, so a
+virtualenv works without extra flags. Set `PY=` to override explicitly.
 
 ## Results so far (lab 1, serial)
 
@@ -54,27 +55,33 @@ Intel Core i5-4690, 4 cores, 6 MiB L3, `double`, `-O3 -march=native`:
 
 Peak is 7.62 GFLOP/s at N = 400; throughput falls 47 % by N = 2000 once the
 working set leaves the 6 MiB L3 cache. Full analysis in
-[`lab01_serial/README.md`](lab01_serial/README.md).
+[`reports/lab01/README.md`](reports/lab01/README.md).
 
 ## Repository layout
 
 ```
 LAB.md                  course assignment (translated)
-lab01_serial/           lab 1 — serial baseline
+src/                    active source code, overwritten by each lab
   main.cpp              i-k-j multiplication, timing, GFLOP/s
   gen.py                matrix generator (seed 42)
   verify.py             NumPy cross-check
   test.sh               correctness suite
-  bench.sh              measurement sweep -> results.csv
-  plot.py               scaling plots -> serial_perf.png
-  README.md             lab report
+  bench.sh              measurement sweep
+  plot.py               scaling plots
+  Makefile              build
+reports/lab01/          results.csv, serial_perf.png, lab report
+reports/lab02..05/      later labs
 ```
+
+`src/` always holds the *current* lab implementation. Earlier stages stay in the
+Git history rather than in parallel directories, so the progression from serial
+to OpenMP to MPI to CUDA is visible in `git log` on the same files.
 
 ## Conventions
 
-- Every result is produced by running the code in this repository — no hand-written
-  numbers.
-- Matrix files (`*.txt`) and build artifacts are generated and git-ignored, so a
-  clone stays small.
+- Every result is produced by running the code in this repository — no
+  hand-written numbers.
+- Matrix dumps (`*.txt`, `*.bin`, `*.dat`) and build artifacts are generated and
+  git-ignored, so a clone stays small.
 - Correctness is checked against an independent implementation (NumPy), never
   against the program's own output.
