@@ -1,6 +1,6 @@
-"""Plot the measurement results into reports/lab01/.
+"""Plot the measurement results.
 
-Reads reports/lab01/results.csv and writes reports/lab01/serial_perf.png:
+Reads lab01_results.csv and writes lab01_serial_perf.png at the repository root:
 execution time on the left, throughput on the right.
 """
 
@@ -14,9 +14,8 @@ matplotlib.use("Agg")  # headless server, no display
 import matplotlib.pyplot as plt
 
 REPO = Path(__file__).resolve().parent.parent
-REPORT_DIR = REPO / "reports" / "lab01"
-CSV_PATH = REPORT_DIR / "results.csv"
-PNG_PATH = REPORT_DIR / "serial_perf.png"
+CSV_PATH = REPO / "lab01_results.csv"
+PNG_PATH = REPO / "lab01_serial_perf.png"
 
 
 def load(path: Path):

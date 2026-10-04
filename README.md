@@ -10,7 +10,7 @@ Student: Daniel Bikmetov · Samara University, group 6214-100503D
 
 | # | Topic | Parallel technology | Deadline | Report |
 |---|---|---|---|---|
-| 1 | Square matrix multiplication, serial baseline | none (`i-k-j`) | 2026-10-05 | [reports/lab01](reports/lab01/README.md) |
+| 1 | Square matrix multiplication, serial baseline | none (`i-k-j`) | 2026-10-05 | [lab01.md](lab01.md) |
 | 2 | Same kernel across threads | OpenMP | 2026-10-15 | — |
 | 3 | Same kernel across nodes | MPI (`Sergey Korolev`) | 2026-11-10 | — |
 | 4 | Same kernel on GPU | CUDA | 2026-12-02 | — |
@@ -33,8 +33,8 @@ Correctness suite and full measurement sweep:
 ```bash
 cd src
 ./test.sh        # N = 200, 400, 800, exits 0 when every size verifies
-./bench.sh       # N = 200 ... 2000, writes reports/lab01/results.csv
-python3 plot.py  # writes reports/lab01/serial_perf.png
+./bench.sh       # N = 200 ... 2000, writes ../lab01_results.csv
+python3 plot.py  # writes ../lab01_serial_perf.png
 ```
 
 The scripts pick the first Python interpreter that can `import numpy`, so a
@@ -54,13 +54,16 @@ Intel Core i5-4690, 4 cores, 6 MiB L3, `double`, `-O3 -march=native`:
 | 2000 | 3963.414 | 4.04 |
 
 Peak is 7.62 GFLOP/s at N = 400; throughput falls 47 % by N = 2000 once the
-working set leaves the 6 MiB L3 cache. Full analysis in
-[`reports/lab01/README.md`](reports/lab01/README.md).
+working set leaves the 6 MiB L3 cache. Full analysis in [lab01.md](lab01.md).
 
 ## Repository layout
 
 ```
 LAB.md                  course assignment (translated)
+README.md               this file
+lab01.md                lab 1 report
+lab01_results.csv       lab 1 measurements
+lab01_serial_perf.png   lab 1 scaling plot
 src/                    active source code, overwritten by each lab
   main.cpp              i-k-j multiplication, timing, GFLOP/s
   gen.py                matrix generator (seed 42)
@@ -69,11 +72,10 @@ src/                    active source code, overwritten by each lab
   bench.sh              measurement sweep
   plot.py               scaling plots
   Makefile              build
-reports/lab01/          results.csv, serial_perf.png, lab report
-reports/lab02..05/      later labs
 ```
 
-`src/` always holds the *current* lab implementation. Earlier stages stay in the
+Reports and measurements sit at the top level, one `<lab>_*` file set per lab.
+`src/` always holds the *current* lab implementation: earlier stages stay in the
 Git history rather than in parallel directories, so the progression from serial
 to OpenMP to MPI to CUDA is visible in `git log` on the same files.
 

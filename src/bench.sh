@@ -1,16 +1,15 @@
 #!/usr/bin/env bash
 # Measurement sweep for the serial build: N = 200..2000.
-# Results are written to reports/lab01/results.csv (n,time_ms,gflops).
+# Results are written to lab01_results.csv at the repository root.
 
 set -euo pipefail
 
 HERE="$(cd "$(dirname "$0")" && pwd)"
 REPO="$(dirname "$HERE")"
-REPORT_DIR="$REPO/reports/lab01"
-CSV="$REPORT_DIR/results.csv"
+CSV="$REPO/lab01_results.csv"
 WORK="$HERE/data"
 
-mkdir -p "$REPORT_DIR" "$WORK"
+mkdir -p "$WORK"
 cd "$HERE"
 
 SIZES="${SIZES:-200 400 800 1200 1600 2000}"
