@@ -1,13 +1,17 @@
 // Lab 2: OpenMP parallel multiplication of two square matrices.
 //
-// First step: distribute the outer loop of the lab 1 i-k-j kernel across
-// threads. Each thread keeps the cache-friendly row-wise access pattern; the
-// only change is that different rows of C are produced concurrently, which is
-// race free because a row of C is written by exactly one iteration.
+// Two levels of optimisation on top of the lab 1 baseline:
+//   1. the outer loop is distributed across threads (i-k-j stays cache friendly
+//      per thread);
+//   2. the iteration space is blocked in both i and j so each thread works on a
+//      square tile of C that fits in L1/L2. collapse(2) flattens the two block
+//      loops into a single parallel loop, which gives the runtime enough
+//      independent work items to balance across threads even for small N.
 //
 // Matrix file format: the first line is the dimension N, followed by N lines of
 // N values each.
 
+#include <algorithm>
 #include <chrono>
 #include <cstddef>
 #include <cstdlib>
@@ -21,6 +25,10 @@
 #include <omp.h>
 
 using Matrix = std::vector<double>;
+
+// Side of the output tile. 64 doubles = 512 B, so the tile row of C plus the
+// matching segment of a row of B stay inside L1.
+constexpr long long TILE = 64;
 
 struct MatrixData {
     std::size_t n;
@@ -67,31 +75,43 @@ void write_matrix(const std::string& path, const MatrixData& m) {
     }
 }
 
-// C = A * B, rows of C distributed across threads.
+// C = A * B with tiled, thread-parallel i-k-j.
 Matrix multiply(const MatrixData& A, const MatrixData& B) {
     if (A.n != B.n) {
         throw std::runtime_error("Matrix sizes differ");
     }
 
-    const std::size_t n = A.n;
-    Matrix c(n * n, 0.0);
+    const long long n = static_cast<long long>(A.n);
+    Matrix c(A.n * A.n, 0.0);
 
     const double* a = A.v.data();
     const double* b = B.v.data();
     double* out = c.data();
 
-    #pragma omp parallel for schedule(static)
-    for (long long ii = 0; ii < static_cast<long long>(n); ++ii) {
-        const std::size_t i = static_cast<std::size_t>(ii);
-        double* row_c = out + i * n;
-        const double* row_a = a + i * n;
+    // Each (ib, jb) pair owns a distinct tile of C, so the collapsed loop is
+    // race free; the k blocks only accumulate into that private tile.
+    #pragma omp parallel for collapse(2) schedule(static)
+    for (long long ib = 0; ib < n; ib += TILE) {
+        for (long long jb = 0; jb < n; jb += TILE) {
+            const long long i_end = std::min(ib + TILE, n);
+            const long long j_end = std::min(jb + TILE, n);
 
-        for (std::size_t k = 0; k < n; ++k) {
-            const double a_ik = row_a[k];  // read once per whole row of B
-            const double* row_b = b + k * n;
+            for (long long kb = 0; kb < n; kb += TILE) {
+                const long long k_end = std::min(kb + TILE, n);
 
-            for (std::size_t j = 0; j < n; ++j) {
-                row_c[j] += a_ik * row_b[j];
+                for (long long i = ib; i < i_end; ++i) {
+                    double* row_c = out + i * n;
+                    const double* row_a = a + i * n;
+
+                    for (long long k = kb; k < k_end; ++k) {
+                        const double a_ik = row_a[k];
+                        const double* row_b = b + k * n;
+
+                        for (long long j = jb; j < j_end; ++j) {
+                            row_c[j] += a_ik * row_b[j];
+                        }
+                    }
+                }
             }
         }
     }
@@ -124,6 +144,7 @@ int main(int argc, char** argv) {
         const double sec = ms / 1000.0;
         const double n = static_cast<double>(A.n);
 
+        // 2*N^3 floating-point operations in a matrix product
         const double gflops = (2.0 * n * n * n) / (sec * 1e9);
 
         write_matrix(out_path, MatrixData{A.n, C});
@@ -135,11 +156,14 @@ int main(int argc, char** argv) {
                   << " time_s=" << sec
                   << " gflops=" << gflops << '\n';
 
+        // Optional fifth argument: append a row to a CSV for the sweep script
         if (argc >= 6) {
             std::ofstream csv(argv[5], std::ios::app);
             if (!csv) {
                 throw std::runtime_error("Cannot write csv: " + std::string(argv[5]));
             }
+            // fixed is required here too, otherwise large values switch to
+            // scientific notation and break the plots and tables
             csv << std::fixed << A.n << ',' << threads << ','
                 << std::setprecision(3) << ms << ','
                 << std::setprecision(6) << gflops << '\n';
