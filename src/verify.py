@@ -1,9 +1,12 @@
 """Automated verification of the matrix product.
 
-Compares C.txt produced by the C++ program against the NumPy reference (A @ B).
+Compares C.txt produced by the C++ program against the NumPy reference
+(numpy.matmul) and reports the error statistics.
+
 Exit code 0 means the difference is within tolerance, 1 means verification failed.
 """
 
+import argparse
 import sys
 
 import numpy as np
@@ -28,25 +31,31 @@ def load_matrix(path: str) -> np.ndarray:
 
 
 def main() -> int:
-    file_a = sys.argv[1] if len(sys.argv) > 1 else "A.txt"
-    file_b = sys.argv[2] if len(sys.argv) > 2 else "B.txt"
-    file_c = sys.argv[3] if len(sys.argv) > 3 else "C.txt"
+    parser = argparse.ArgumentParser(description="Verify C against A @ B")
+    parser.add_argument("a", nargs="?", default="A.txt")
+    parser.add_argument("b", nargs="?", default="B.txt")
+    parser.add_argument("c", nargs="?", default="C.txt")
+    parser.add_argument("--rtol", type=float, default=1e-5)
+    parser.add_argument("--atol", type=float, default=1e-5)
+    parser.add_argument("--label", default="", help="extra text for the output line")
+    args = parser.parse_args()
 
-    a = load_matrix(file_a)
-    b = load_matrix(file_b)
-    c = load_matrix(file_c)
+    a = load_matrix(args.a)
+    b = load_matrix(args.b)
+    c = load_matrix(args.c)
 
-    reference = a @ b
+    reference = np.matmul(a, b)
 
     abs_err = float(np.max(np.abs(c - reference)))
     scale = max(1.0, float(np.max(np.abs(reference))))
     rel_err = abs_err / scale
 
-    print(f"n = {a.shape[0]}")
+    tag = f" [{args.label}]" if args.label else ""
+    print(f"n = {a.shape[0]}{tag}")
     print(f"max_abs_error = {abs_err:.6e}")
     print(f"max_rel_error = {rel_err:.6e}")
 
-    if np.allclose(c, reference, rtol=1e-5, atol=1e-5):
+    if np.allclose(c, reference, rtol=args.rtol, atol=args.atol):
         print("VERIFICATION: OK")
         return 0
 
