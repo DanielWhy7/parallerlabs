@@ -11,20 +11,21 @@ Student: Daniel Bikmetov · Samara University, group 6214-100503D
 | # | Topic | Parallel technology | Deadline | Report |
 |---|---|---|---|---|
 | 1 | Square matrix multiplication, serial baseline | none (`i-k-j`) | 2026-10-05 | [lab01.md](lab01.md) |
-| 2 | Same kernel across threads | OpenMP | 2026-10-15 | — |
+| 2 | Same kernel across threads | OpenMP + cache tiling | 2026-10-15 | [lab02.md](lab02.md) |
 | 3 | Same kernel across nodes | MPI (`Sergey Korolev`) | 2026-11-10 | — |
 | 4 | Same kernel on GPU | CUDA | 2026-12-02 | — |
 | 5 | Stanford CS149 assignment | — | 2026-12-15 | — |
 
 ## Quick start
 
-Lab 1 needs a C++17 compiler and Python with NumPy and Matplotlib:
+The active implementation needs a C++17 compiler with OpenMP and Python with
+NumPy and Matplotlib:
 
 ```bash
 cd src
-make                                      # -O3 -march=native -std=c++17
+make                                      # -O3 -march=native -fopenmp -std=c++17
 python3 gen.py 800                        # writes A.txt and B.txt
-./matmul A.txt B.txt C.txt                # prints N, time and GFLOP/s
+./matmul A.txt B.txt C.txt 4              # 4 threads: prints N, threads, time, GFLOP/s
 python3 verify.py A.txt B.txt C.txt       # compares against A @ B from NumPy
 ```
 
@@ -32,46 +33,57 @@ Correctness suite and full measurement sweep:
 
 ```bash
 cd src
-./test.sh        # N = 200, 400, 800, exits 0 when every size verifies
-./bench.sh       # N = 200 ... 2000, writes ../lab01_results.csv
-python3 plot.py  # writes ../lab01_serial_perf.png
+./test.sh        # sizes x thread counts, exits 0 when every combination verifies
+./bench.sh       # N = 200 ... 2000 x p = 1, 2, 4, 8, 16 -> ../lab02_results.csv
+python3 plot.py  # writes ../lab02_omp_speedup.png and ../lab02_omp_efficiency.png
 ```
 
 The scripts pick the first Python interpreter that can `import numpy`, so a
 virtualenv works without extra flags. Set `PY=` to override explicitly.
 
-## Results so far (lab 1, serial)
+## Results so far
 
-Intel Core i5-4690, 4 cores, 6 MiB L3, `double`, `-O3 -march=native`:
+Hardware: Intel Core i5-4690, 4 cores / 4 threads (**no SMT**), 6 MiB L3,
+`double`, `-O3 -march=native`.
 
-| N | Time, ms | GFLOP/s |
-|---:|---:|---:|
-| 200 | 2.119 | 7.55 |
-| 400 | 16.787 | 7.62 |
-| 800 | 152.687 | 6.71 |
-| 1200 | 749.734 | 4.61 |
-| 1600 | 1985.959 | 4.12 |
-| 2000 | 3963.414 | 4.04 |
+Lab 1 — serial `i-k-j`, best 7.62 GFLOP/s at N = 400, falling to 4.04 GFLOP/s at
+N = 2000 once the working set leaves L3. See [lab01.md](lab01.md).
 
-Peak is 7.62 GFLOP/s at N = 400; throughput falls 47 % by N = 2000 once the
-working set leaves the 6 MiB L3 cache. Full analysis in [lab01.md](lab01.md).
+Lab 2 — OpenMP with 64-element tiling:
+
+| N | serial (lab 1), ms | T=4, ms | speedup vs lab 1 |
+|---:|---:|---:|---:|
+| 200 | 2.119 | 0.970 | 2.18× |
+| 400 | 16.787 | 5.999 | 2.80× |
+| 800 | 152.687 | 40.768 | 3.75× |
+| 1200 | 749.734 | 144.107 | 5.20× |
+| 1600 | 1985.959 | 349.220 | 5.69× |
+| 2000 | 3963.414 | 679.874 | 5.83× |
+
+Peak **25.118 GFLOP/s** at N = 800, p = 4. Scaling stops at the four physical
+cores: p = 8 and p = 16 give no further gain and cost up to 1.43× on small
+matrices. Full analysis in [lab02.md](lab02.md).
 
 ## Repository layout
 
 ```
-LAB.md                  course assignment (translated)
-README.md               this file
-lab01.md                lab 1 report
-lab01_results.csv       lab 1 measurements
-lab01_serial_perf.png   lab 1 scaling plot
-src/                    active source code, overwritten by each lab
-  main.cpp              i-k-j multiplication, timing, GFLOP/s
-  gen.py                matrix generator (seed 42)
-  verify.py             NumPy cross-check
-  test.sh               correctness suite
-  bench.sh              measurement sweep
-  plot.py               scaling plots
-  Makefile              build
+LAB.md                    course assignment (translated)
+README.md                 this file
+lab01.md                  lab 1 report
+lab01_results.csv         lab 1 measurements
+lab01_serial_perf.png     lab 1 scaling plot
+lab02.md                  lab 2 report
+lab02_results.csv         lab 2 measurements (N x threads)
+lab02_omp_speedup.png     lab 2 speedup chart
+lab02_omp_efficiency.png  lab 2 efficiency chart
+src/                      active source code, overwritten by each lab
+  main.cpp                tiled OpenMP kernel, thread count from the CLI
+  gen.py                  matrix generator (seed 42)
+  verify.py               NumPy cross-check
+  test.sh                 correctness suite (sizes x threads)
+  bench.sh                measurement sweep
+  plot.py                 speedup and efficiency charts
+  Makefile                build with -fopenmp
 ```
 
 Reports and measurements sit at the top level, one `<lab>_*` file set per lab.

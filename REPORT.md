@@ -1,188 +1,256 @@
-# Lab 1 — Serial multiplication of square matrices
+# Lab 2 — OpenMP parallel matrix multiplication
 
 ## Problem statement
 
-Write a C++ program that multiplies two square matrices of dimension `N` and run
-a series of timing measurements.
+Modify the lab 1 program for parallel execution with OpenMP. Run a series of
+experiments with different thread counts (1, 2, 4, 8, 16) and different matrix
+sizes (200, 400, 800, 1200, 1600, 2000), and analyse how execution time depends
+on the problem size and on the parallelisation parameters.
 
-- **Input:** the files `A.txt` and `B.txt` with the source matrix values.
-- **Output:** the file `C.txt` with the product, the execution time (ms and s),
-  the problem size (`N`) and the achieved throughput (GFLOP/s).
-- **Verification:** the result is compared against the reference product computed
-  in NumPy (`numpy.allclose`).
+Deadline: 2026-10-15.
 
-This is the baseline version, strictly serial. It is the correctness reference
-and the starting point for the later OpenMP (lab 2), MPI (lab 3) and CUDA
-(lab 4) work.
+## What changed relative to lab 1
 
-## File format
+Lab 1 was a serial `i-k-j` kernel reaching 7.62 GFLOP/s at `N = 400` and dropping
+to 4.04 GFLOP/s at `N = 2000` once the working set left the 6 MiB L3 cache.
 
-The first line is the dimension `N`, followed by `N` lines of `N` values:
+Lab 2 keeps the same file format and the same reference implementation, and adds
+two things to `src/main.cpp`:
 
+1. **Thread parallelism over the outer loop**, with the thread count taken from
+   the command line (`omp_set_num_threads(T)`).
+2. **Two-dimensional cache blocking** of the iteration space, `TILE = 64`
+   (`0x40`) elements per side, combined with `collapse(2)`.
+
+The interface is now:
+
+```bash
+./matmul <A> <B> <C> <threads> [metrics_csv]
 ```
-4
-0.125 0.931 0.447 0.312
-...
-```
 
-`main.cpp` and `verify.py` read the same format, so both work on files produced
-by `gen.py` without conversion.
+### Why the collapsed loop is race free
 
-## The algorithm
+The obvious way to use `collapse(2)` — over the `i` and `k` blocks — would be
+wrong: every `k` block accumulates into the *same* rows of `C`, so two threads
+would write the same memory.
 
-The implementation is the classic triple product with the inner loops ordered
-**`i-k-j`**:
+The implementation instead collapses the `i` and `j` blocks. Each `(ib, jb)`
+pair owns a distinct square tile of `C`, and all `k` blocks for that tile run
+inside the same thread:
 
 ```cpp
-for (i = 0; i < n; ++i)
-    for (k = 0; k < n; ++k) {
-        double a_ik = row_a[k];
-        for (j = 0; j < n; ++j)
-            row_c[j] += a_ik * row_b[j];
-    }
+constexpr long long TILE = 64;
+
+#pragma omp parallel for collapse(2) schedule(static)
+for (long long ib = 0; ib < n; ib += TILE)
+    for (long long jb = 0; jb < n; jb += TILE)
+        for (long long kb = 0; kb < n; kb += TILE)
+            for (long long i = ib; i < i_end; ++i) {
+                double* row_c = out + i * n;
+                const double* row_a = a + i * n;
+                for (long long k = kb; k < k_end; ++k) {
+                    const double a_ik = row_a[k];
+                    const double* row_b = b + k * n;
+                    for (long long j = jb; j < j_end; ++j)
+                        row_c[j] += a_ik * row_b[j];
+                }
+            }
 ```
 
-Why not the naive `i-j-k` order that follows the definition
-`C[i][j] = Σ A[i][k]·B[k][j]` directly?
-
-| Order | Memory access in the inner loop | Behaviour |
-|---|---|---|
-| `i-j-k` | `A[i][k]` along a row, `B[k][j]` along a **column** | stride of `N·8` bytes through `B`, every access is a cache miss |
-| `i-k-j` | `B[k][*]` along a row, `C[i][*]` along a row | both accesses are sequential, whole rows stay in cache |
-
-With `i-k-j` the row `B[k]` is loaded into cache once and reused for all `N`
-iterations of the inner loop, and `a_ik` is read once per whole row. That is why
-this order beats the naive one by a large factor at an identical operation count.
-
-Row pointers (`row_c`, `row_a`, `row_b`) are hoisted out of the inner loop, which
-removes index arithmetic from the hottest code.
+A 64-element tile row is 512 B, so the active segment of a `C` row and the
+matching segment of a `B` row stay inside L1 for the whole `k` sweep. Collapsing
+two block loops also multiplies the number of independent work items by
+`(n/TILE)²`, which matters at small `N`: at `N = 200` there are only 4 row blocks
+but 16 tiles, so four threads still get work.
 
 ## Test bench
 
 | Parameter | Value |
 |---|---|
 | CPU | Intel Core i5-4690, 4 cores / 4 threads, 3.50 GHz (up to 3.90 GHz) |
+| SMT | **absent** — 1 thread per core, so 4 hardware threads total |
 | Cache L1d / L2 / L3 | 128 KiB (4×32) / 1 MiB (4×256) / 6 MiB (shared) |
 | RAM | 31 GiB |
 | OS | Arch Linux, kernel 6.18.65-lts |
-| Compiler | g++ (GCC) 16.2.1 |
-| Build flags | `-O3 -march=native -std=c++17 -Wall -Wextra` |
+| Compiler | g++ (GCC) 16.2.1, OpenMP 5.0 (`_OPENMP = 202111`) |
+| Build flags | `-O3 -march=native -fopenmp -std=c++17 -Wall -Wextra` |
 | Element type | `double` (8 bytes) |
 
-## Build and run
+The thread sweep goes up to 16 while the machine has 4 hardware threads. That is
+deliberate: `T = 8` and `T = 16` oversubscribe the CPU by 2× and 4×, which shows
+what the scheduler does when asked for more parallelism than the silicon has.
 
-All commands below are run from `src/` (the active implementation directory).
+## Measurement method
 
-```bash
-make
-python3 gen.py 800                       # writes A.txt and B.txt
-./matmul A.txt B.txt C.txt               # prints N, time and GFLOP/s
-python3 verify.py A.txt B.txt C.txt
+- Matrices come from `src/gen.py` with the fixed seed `42`, so all runs are
+  reproducible.
+- Time is measured with `std::chrono::steady_clock` around the multiplication
+  only; reading `A`/`B` and writing `C` (~5.3 s of text I/O at `N = 2000`) are
+  excluded from the timing.
+- Speedup `S(p) = T(1) / T(p)`, where `T(1)` is the same tiled kernel run on one
+  thread.
+- Efficiency `E(p) = S(p) / p`.
+
+## Results
+
+Every value below is copied from `results.csv`.
+
+| N | p | Time, ms | GFLOP/s | S(p) | E(p) |
+|---:|---:|---:|---:|---:|---:|
+| 200 | 1 | 2.374 | 6.740 | 1.0000 | 1.0000 |
+| 200 | 2 | 1.609 | 9.944 | 1.4755 | 0.7377 |
+| 200 | 4 | 0.970 | 16.499 | 2.4474 | 0.6119 |
+| 200 | 8 | 1.213 | 13.195 | 1.9571 | 0.2446 |
+| 200 | 16 | 1.384 | 11.563 | 1.7153 | 0.1072 |
+| 400 | 1 | 17.735 | 7.217 | 1.0000 | 1.0000 |
+| 400 | 2 | 10.471 | 12.224 | 1.6937 | 0.8469 |
+| 400 | 4 | 5.999 | 21.337 | 2.9563 | 0.7391 |
+| 400 | 8 | 5.984 | 21.392 | 2.9637 | 0.3705 |
+| 400 | 16 | 6.866 | 18.643 | 2.5830 | 0.1614 |
+| 800 | 1 | 135.483 | 7.558 | 1.0000 | 1.0000 |
+| 800 | 2 | 72.461 | 14.132 | 1.8697 | 0.9349 |
+| 800 | 4 | 40.768 | 25.118 | 3.3233 | 0.8308 |
+| 800 | 8 | 46.017 | 22.252 | 2.9442 | 0.3680 |
+| 800 | 16 | 44.979 | 22.766 | 3.0121 | 0.1883 |
+| 1200 | 1 | 478.973 | 7.215 | 1.0000 | 1.0000 |
+| 1200 | 2 | 247.383 | 13.970 | 1.9362 | 0.9681 |
+| 1200 | 4 | 144.107 | 23.982 | 3.3237 | 0.8309 |
+| 1200 | 8 | 145.744 | 23.713 | 3.2864 | 0.4108 |
+| 1200 | 16 | 146.616 | 23.572 | 3.2669 | 0.2042 |
+| 1600 | 1 | 1117.092 | 7.333 | 1.0000 | 1.0000 |
+| 1600 | 2 | 659.787 | 12.416 | 1.6931 | 0.8466 |
+| 1600 | 4 | 349.220 | 23.458 | 3.1988 | 0.7997 |
+| 1600 | 8 | 390.771 | 20.964 | 2.8587 | 0.3573 |
+| 1600 | 16 | 364.978 | 22.445 | 3.0607 | 0.1913 |
+| 2000 | 1 | 2348.329 | 6.813 | 1.0000 | 1.0000 |
+| 2000 | 2 | 1225.991 | 13.051 | 1.9155 | 0.9577 |
+| 2000 | 4 | 679.874 | 23.534 | 3.4541 | 0.8635 |
+| 2000 | 8 | 679.700 | 23.540 | 3.4549 | 0.4319 |
+| 2000 | 16 | 671.895 | 23.813 | 3.4951 | 0.2184 |
+
+![Speedup against thread count](perf.png)
+
+![Parallel efficiency against thread count](perf_secondary.png)
+
+## Correctness
+
+`src/test.sh` checks every combination of `N ∈ {200, 400, 800}` and
+`T ∈ {1, 2, 4, 8, 16}` against `numpy.matmul` with `np.allclose(rtol=1e-5,
+atol=1e-5)`:
+
+```
+ALL TESTS PASSED (15 combinations)
 ```
 
-Measurement sweep and plot (also from `src/`; both scripts write to the
-repository root):
-
-```bash
-./bench.sh       # every N in SIZES -> results.csv
-python3 plot.py  # -> perf.png
-```
-
-## Measurements
-
-All matrices come from `gen.py` with the fixed seed `42`, so the runs are
-reproducible. Time is measured with `std::chrono::steady_clock` around the
-multiplication itself — file generation and disk I/O are excluded.
-
-| N | Time, ms | Performance, GFLOP/s |
-|---:|---:|---:|
-| 200 | 2.119 | 7.55 |
-| 400 | 16.787 | 7.62 |
-| 800 | 152.687 | 6.71 |
-| 1200 | 749.734 | 4.61 |
-| 1600 | 1985.959 | 4.12 |
-| 2000 | 3963.414 | 4.04 |
-
-![Scaling of the serial version](perf.png)
-
-## Correctness check
-
-```bash
-cd src
-./test.sh          # N = 200, 400, 800
-```
-
-Output:
-
-```
-=== N=200  max_abs_error = 0.000000e+00  VERIFICATION: OK
-=== N=400  max_abs_error = 2.700062e-13  VERIFICATION: OK
-=== N=800  max_abs_error = 8.242296e-13  VERIFICATION: OK
-ALL TESTS PASSED
-```
-
-The absolute error grows with `N` and stays around `10^-12`, which is expected:
-each element `C[i][j]` is a sum of `N` products, so rounding error accumulates
-proportionally to `N`. With `float` instead of `double` the error would be
-orders of magnitude larger, around `10^-5`.
+Exit code `0x00`. The largest observed deviation is `8.24e-13`, unchanged from
+lab 1 — tiling changes the summation order inside a tile but not the magnitude of
+the accumulated rounding error.
 
 ## Analysis
 
-**1. A plateau at 7.5–7.6 GFLOP/s for small N.** At `N = 200…400` the working set
-(`A`, `B` and `C` together) occupies 0.9–3.7 MiB and fits entirely in the 6 MiB
-L3 cache, so main memory is barely involved.
+### Cache blocking helps even on one thread
 
-**2. A 47 % drop as N grows.** At `N ≥ 1200` a single matrix already takes 11 MiB
-and all three take 33 MiB — five times the L3 size. Rows of `B` stop being
-reused from cache and are streamed from RAM, so the limit becomes memory
-bandwidth rather than arithmetic.
+Comparing the lab 1 serial kernel with the lab 2 tiled kernel pinned to one
+thread isolates the effect of blocking:
 
-**3. Time grows faster than N³.** Increasing `N` tenfold (200 → 2000) increases
-the operation count 1000-fold but the execution time 1870-fold. The difference is
-memory-access degradation, not extra computation.
+| N | lab 1 serial, ms | lab 2, T=1, ms | Change |
+|---:|---:|---:|---:|
+| 200 | 2.119 | 2.374 | 12.0 % slower |
+| 400 | 16.787 | 17.735 | 5.6 % slower |
+| 800 | 152.687 | 135.483 | 11.3 % faster |
+| 1200 | 749.734 | 478.973 | 36.1 % faster |
+| 1600 | 1985.959 | 1117.092 | 43.8 % faster |
+| 2000 | 3963.414 | 2348.329 | 40.7 % faster |
 
-| N | ms / N³·10⁹ | Slowdown vs N=200 |
-|---:|---:|---:|
-| 200 | 0.1324 | 1.0× |
-| 400 | 0.1311 | 7.9× |
-| 800 | 0.1491 | 72.1× |
-| 1200 | 0.2169 | 353.8× |
-| 1600 | 0.2424 | 937.2× |
-| 2000 | 0.2477 | 1870.4× |
+At `N = 200` and `N = 400` the tiles are pure overhead — the whole working set
+already fits in L3, so splitting it costs loop bookkeeping and reduces the
+length of the innermost loop. From `N = 800` upward, where lab 1 was streaming
+`B` from RAM, blocking pays for itself and eventually cuts the time by 40 %.
 
-The normalised cost `ms/N³` holds at `0.13` up to `N = 800` and rises to `0.248`
-by `N = 2000` — a factor of 1.9, which is exactly what produces the excess over
-cubic scaling.
+### Scaling to 4 threads
 
-**4. Distance to peak.** The theoretical peak for AVX2 FMA on `double` is about
-200 GFLOP/s (4 cores × 3.5 GHz × 16 FLOP/cycle); the measured 7.6 GFLOP/s is
-therefore a small fraction of it. The cause is scalar code without explicit
-blocking or intrinsics — automatic vectorisation by GCC is limited here by the
-write dependency into `row_c[j]`.
+Speedup grows up to the number of physical cores and stops there:
+
+| N | S(2) | S(4) | S(8) | S(16) | best S |
+|---:|---:|---:|---:|---:|---:|
+| 200 | 1.4755 | 2.4474 | 1.9571 | 1.7153 | 2.4474 (p=4) |
+| 400 | 1.6937 | 2.9563 | 2.9637 | 2.5830 | 2.9637 (p=8) |
+| 800 | 1.8697 | 3.3233 | 2.9442 | 3.0121 | 3.3233 (p=4) |
+| 1200 | 1.9362 | 3.3237 | 3.2864 | 3.2669 | 3.3237 (p=4) |
+| 1600 | 1.6931 | 3.1988 | 2.8587 | 3.0607 | 3.1988 (p=4) |
+| 2000 | 1.9155 | 3.4541 | 3.4549 | 3.4951 | 3.4951 (p=16) |
+
+At `p = 2` the kernel gets 1.69–1.94×, i.e. 85–97 % efficiency. At `p = 4` it
+reaches 3.20–3.45×, i.e. 80–86 %. Beyond 4 it never improves meaningfully: the
+extra threads only share the same four execution units.
+
+### SMT and hyper-threading saturation
+
+This CPU has no SMT — `Thread(s) per core = 1`, four physical cores, four
+logical processors. There is therefore no second hardware thread per core that
+oversubscription could exploit.
+
+That is exactly what the data shows. `T = 8` and `T = 16` add no throughput:
+
+- at `N = 2000`, `S(8) = 3.4549` and `S(16) = 3.4951` against `S(4) = 3.4541`,
+  which is inside run-to-run noise (679.700 ms and 671.895 ms against 679.874 ms);
+- at `N = 200`, where the per-run time is only ~1 ms, oversubscription actively
+  hurts: `S(16) = 1.7153` against `S(4) = 2.4474`, i.e. 1.43× slower, because
+  thread creation and barrier synchronisation cost more than the work itself;
+- efficiency collapses as `1/p` instead of rising: `E(16) = 0.1072…0.2184`.
+
+On a machine *with* SMT the same curve would keep climbing to `p = 8` (four
+cores × two hardware threads) and only then flatten, though rarely above ~1.3×
+per core for a floating-point kernel. Here the ceiling is literally four.
+
+### Memory bandwidth, not arithmetic, is the limit
+
+Peak measured throughput is **25.118 GFLOP/s** at `N = 800`, `p = 4`. The
+theoretical AVX2 FMA peak for four cores at 3.5 GHz is 4 × 3.5 × 16 = 224 GFLOP/s,
+so the kernel reaches about 11 % of it — and it stops scaling exactly at the core
+count rather than at the FLOP limit.
+
+The 64-element tile needs, per `k` step, one 512 B segment of `B` and one 512 B
+segment of `C` for roughly 128 fused multiply-adds. That is a very high
+bytes-per-FLOP ratio, so as soon as four cores run concurrently they saturate the
+shared 6 MiB L3 and the memory controller instead of the FMA units. This is why
+`S(4) ≈ 3.3` rather than 4.0: adding threads stops helping once the bus is full.
+
+### Small matrices parallelise worse
+
+`N = 200` is the weakest case at every thread count — best `S = 2.4474`,
+efficiency 0.61. The whole problem runs in ~1–2 ms, so OpenMP start-up, barrier
+and the uneven division of 16 tiles across 4 threads dominate. Larger problems
+amortise the same overhead over much more work: at `N = 2000` efficiency at
+`p = 4` is 0.8635.
 
 ## Conclusions
 
-1. The `i-k-j` loop order gives cache-friendly memory access and is the minimum
-   necessary optimisation for a serial matrix product.
-2. Serial throughput on this machine reaches **7.62 GFLOP/s** at `N = 400` and
-   falls to **4.04 GFLOP/s** at `N = 2000` once the working set leaves the L3 cache.
-3. The limiting factor is memory, not arithmetic; further gains require blocking
-   (tiling) and/or parallelisation, which is exactly the subject of the following
-   labs.
-4. NumPy verification confirms correctness at every size (error ≤ `10^-12`).
+1. `collapse(2)` over `(i, j)` blocks gives a race-free tiled kernel with enough
+   independent tasks to balance across threads even at small `N`.
+2. Blocking alone is worth up to **1.78×** at `N = 2000` (`3963 ms → 2348 ms`)
+   with a single thread.
+3. Adding threads brings the total to **5.83×** over the lab 1 serial baseline at
+   `N = 2000` (3963.414 ms → 679.874 ms at `p = 4`), and **5.63×** on aggregate
+   across all six sizes.
+4. Parallel efficiency at `p = 4` is 0.61–0.86, limited by shared L3 and memory
+   bandwidth rather than by the arithmetic units.
+5. The machine has no SMT, so `p > 4` yields nothing: `T = 8`/`T = 16` plateau at
+   `S ≈ 3.3–3.5` and cost up to 1.43× on small matrices.
+6. Peak throughput is **25.118 GFLOP/s** at `N = 800`, `p = 4` — about 11 % of the
+   AVX2 peak for this CPU.
 
-## Directory contents
+## Files
 
 | File | Purpose |
 |---|---|
-| `main.cpp` | serial `i-k-j` multiplication, timing |
-| `gen.py` | generates `A.txt` / `B.txt` (seed 42) |
-| `verify.py` | compares `C.txt` against NumPy `A @ B` |
-| `test.sh` | correctness suite for `N = 200, 400, 800` |
-| `bench.sh` | sweep `N = 200…2000`, writes `results.csv` |
-| `plot.py` | plots from `results.csv` → `perf.png` |
-| `Makefile` | build with `-O3 -march=native -std=c++17` |
-
-Matrix files (`A.txt`, `B.txt`, `C.txt`, the `data/` and `data_test/`
-directories) are never committed — they are regenerated on demand and listed in
-`.gitignore`.
+| `src/main.cpp` | tiled OpenMP `i-k-j` kernel, thread count from the CLI |
+| `src/gen.py` | generates `A.txt` / `B.txt` (seed 42) |
+| `src/verify.py` | compares `C.txt` against `numpy.matmul` |
+| `src/test.sh` | correctness across sizes × thread counts |
+| `src/bench.sh` | sweep `N` × `T`, writes `results.csv` |
+| `src/plot.py` | speedup and efficiency charts |
+| `src/Makefile` | build with `-fopenmp` |
+| `results.csv` | raw measurements |
+| `perf.png` | speedup against thread count |
+| `perf_secondary.png` | parallel efficiency against thread count |
