@@ -1,8 +1,9 @@
-# Lab 2 — OpenMP parallel matrix multiplication.
-# Build: make        Run: ./matmul A.txt B.txt C.txt <threads> [csv]
+# Lab 3 — distributed MPI matrix multiplication.
 
-CXX      ?= g++
-CXXFLAGS ?= -O3 -march=native -fopenmp -std=c++17 -Wall -Wextra
+# GNU make predefines CXX as g++, so "?=" would never pick mpicxx here.
+# A plain "=" still lets the command line win: make CXX=g++ ...
+CXX      = mpicxx
+CXXFLAGS ?= -O3 -march=native -std=c++17 -Wall -Wextra
 TARGET    = matmul
 SRC       = main.cpp
 
@@ -13,10 +14,9 @@ all: $(TARGET)
 $(TARGET): $(SRC)
 	$(CXX) $(CXXFLAGS) -o $(TARGET) $(SRC)
 
-# Quick check on a small matrix with every available thread
 run: $(TARGET)
 	../labenv/bin/python gen.py 400 --out .
-	./$(TARGET) A.txt B.txt C.txt $$(nproc)
+	mpirun -np 4 ./$(TARGET) A.txt B.txt C.txt
 
 clean:
 	rm -f $(TARGET)
