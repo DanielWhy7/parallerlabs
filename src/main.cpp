@@ -1,19 +1,23 @@
 // Lab 3: distributed multiplication of two square matrices with MPI.
 //
-// First working version: row-wise decomposition with MPI_Bcast for B,
-// MPI_Scatter for the row blocks of A, and MPI_Gather for the result blocks.
+// Row-wise decomposition: matrix B is broadcast in full to every rank (it is
+// needed by all of them), matrix A is split into contiguous row blocks, each
+// rank computes the matching block of C, and the blocks are gathered back on
+// rank 0. Bcast carries N*N doubles, Scatterv/Gatherv carry only N*N/P each.
 //
-// Scatter and Gather require every rank to receive the same number of elements,
-// so this version assumes N divides evenly by the rank count.
+// Scatterv/Gatherv rather than Scatter/Gather so that N does not have to divide
+// evenly by the rank count: the first (N mod P) ranks take one extra row.
 //
 // Matrix file format: the first line is the dimension N, followed by N lines of
 // N values each.
 
+#include <algorithm>
 #include <cstddef>
 #include <cstdlib>
 #include <fstream>
 #include <iomanip>
 #include <iostream>
+#include <numeric>
 #include <stdexcept>
 #include <string>
 #include <vector>
@@ -90,6 +94,7 @@ int main(int argc, char** argv) {
         const std::string c_path = argv[3];
         const std::string csv_path = (argc >= 5) ? argv[4] : "";
 
+        // --- input (rank 0 only, excluded from the timing) ---
         int n = 0;
         Matrix a_full;
         Matrix b_full;
@@ -106,30 +111,40 @@ int main(int argc, char** argv) {
         }
         MPI_Bcast(&n, 1, MPI_INT, 0, MPI_COMM_WORLD);
 
-        if (n % size != 0) {
-            throw std::runtime_error(
-                "Matrix size " + std::to_string(n) +
-                " is not divisible by the rank count " + std::to_string(size));
-        }
-
         if (rank != 0) {
             b_full.assign(static_cast<std::size_t>(n) * n, 0.0);
         }
 
-        const int local_rows = n / size;
-        const int local_elems = local_rows * n;
+        // --- row blocks: first (n mod size) ranks take one extra row ---
+        const int base_rows = n / size;
+        const int remainder = n % size;
 
-        Matrix a_local(static_cast<std::size_t>(local_elems), 0.0);
-        Matrix c_local(static_cast<std::size_t>(local_elems), 0.0);
+        std::vector<int> row_counts(size), elem_counts(size), elem_displs(size);
+        for (int r = 0; r < size; ++r) {
+            row_counts[r] = base_rows + (r < remainder ? 1 : 0);
+            elem_counts[r] = row_counts[r] * n;
+        }
+        elem_displs[0] = 0;
+        for (int r = 1; r < size; ++r) {
+            elem_displs[r] = elem_displs[r - 1] + elem_counts[r - 1];
+        }
 
+        const int local_rows = row_counts[rank];
+        Matrix a_local(static_cast<std::size_t>(local_rows) * n, 0.0);
+        Matrix c_local(static_cast<std::size_t>(local_rows) * n, 0.0);
+
+        // --- distributed phase ---
         const double t0 = MPI_Wtime();
 
         MPI_Bcast(b_full.data(), n * n, MPI_DOUBLE, 0, MPI_COMM_WORLD);
-        MPI_Scatter(a_full.empty() ? nullptr : a_full.data(), local_elems, MPI_DOUBLE,
-                    a_local.data(), local_elems, MPI_DOUBLE, 0, MPI_COMM_WORLD);
+        MPI_Scatterv(a_full.empty() ? nullptr : a_full.data(),
+                     elem_counts.data(), elem_displs.data(), MPI_DOUBLE,
+                     a_local.data(), local_rows * n, MPI_DOUBLE,
+                     0, MPI_COMM_WORLD);
 
         const double t1 = MPI_Wtime();
 
+        // local C block = A block * B, cache-friendly i-k-j
         for (int i = 0; i < local_rows; ++i) {
             double* row_c = c_local.data() + static_cast<std::size_t>(i) * n;
             const double* row_a = a_local.data() + static_cast<std::size_t>(i) * n;
@@ -150,12 +165,14 @@ int main(int argc, char** argv) {
         if (rank == 0) {
             c_full.assign(static_cast<std::size_t>(n) * n, 0.0);
         }
-        MPI_Gather(c_local.data(), local_elems, MPI_DOUBLE,
-                   c_full.empty() ? nullptr : c_full.data(), local_elems, MPI_DOUBLE,
-                   0, MPI_COMM_WORLD);
+        MPI_Gatherv(c_local.data(), local_rows * n, MPI_DOUBLE,
+                    c_full.empty() ? nullptr : c_full.data(),
+                    elem_counts.data(), elem_displs.data(), MPI_DOUBLE,
+                    0, MPI_COMM_WORLD);
 
         const double t3 = MPI_Wtime();
 
+        // report the slowest rank's compute time, not rank 0's
         const double local_compute = t2 - t1;
         double max_compute = 0.0;
         MPI_Reduce(&local_compute, &max_compute, 1, MPI_DOUBLE, MPI_MAX, 0, MPI_COMM_WORLD);
