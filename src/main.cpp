@@ -1,37 +1,33 @@
-// Lab 2: OpenMP parallel multiplication of two square matrices.
+// Lab 3: distributed multiplication of two square matrices with MPI.
 //
-// Two levels of optimisation on top of the lab 1 baseline:
-//   1. the outer loop is distributed across threads (i-k-j stays cache friendly
-//      per thread);
-//   2. the iteration space is blocked in both i and j so each thread works on a
-//      square tile of C that fits in L1/L2. collapse(2) flattens the two block
-//      loops into a single parallel loop, which gives the runtime enough
-//      independent work items to balance across threads even for small N.
+// Row-wise decomposition: matrix B is broadcast in full to every rank (it is
+// needed by all of them), matrix A is split into contiguous row blocks, each
+// rank computes the matching block of C, and the blocks are gathered back on
+// rank 0. Bcast carries N*N doubles, Scatterv/Gatherv carry only N*N/P each.
+//
+// Scatterv/Gatherv rather than Scatter/Gather so that N does not have to divide
+// evenly by the rank count: the first (N mod P) ranks take one extra row.
 //
 // Matrix file format: the first line is the dimension N, followed by N lines of
 // N values each.
 
 #include <algorithm>
-#include <chrono>
 #include <cstddef>
 #include <cstdlib>
 #include <fstream>
 #include <iomanip>
 #include <iostream>
+#include <numeric>
 #include <stdexcept>
 #include <string>
 #include <vector>
 
-#include <omp.h>
+#include <mpi.h>
 
 using Matrix = std::vector<double>;
 
-// Side of the output tile. 64 doubles = 512 B, so the tile row of C plus the
-// matching segment of a row of B stay inside L1.
-constexpr long long TILE = 64;
-
 struct MatrixData {
-    std::size_t n;
+    int n;
     Matrix v;
 };
 
@@ -41,16 +37,16 @@ MatrixData read_matrix(const std::string& path) {
         throw std::runtime_error("Cannot open file: " + path);
     }
 
-    std::size_t n = 0;
+    int n = 0;
     if (!(in >> n)) {
         throw std::runtime_error("Cannot read matrix size from: " + path);
     }
-    if (n == 0) {
-        throw std::runtime_error("Matrix size is zero in: " + path);
+    if (n <= 0) {
+        throw std::runtime_error("Matrix size must be positive in: " + path);
     }
 
-    MatrixData m{n, Matrix(n * n)};
-    for (std::size_t i = 0; i < n * n; ++i) {
+    MatrixData m{n, Matrix(static_cast<std::size_t>(n) * n)};
+    for (std::size_t i = 0; i < m.v.size(); ++i) {
         if (!(in >> m.v[i])) {
             throw std::runtime_error("Bad matrix data in: " + path);
         }
@@ -58,120 +54,162 @@ MatrixData read_matrix(const std::string& path) {
     return m;
 }
 
-void write_matrix(const std::string& path, const MatrixData& m) {
+void write_matrix(const std::string& path, int n, const Matrix& v) {
     std::ofstream out(path);
     if (!out) {
         throw std::runtime_error("Cannot write file: " + path);
     }
 
-    out << m.n << '\n';
+    out << n << '\n';
     out << std::setprecision(17);
 
-    for (std::size_t i = 0; i < m.n; ++i) {
-        for (std::size_t j = 0; j < m.n; ++j) {
-            out << m.v[i * m.n + j];
-            out << (j + 1 == m.n ? '\n' : ' ');
+    for (int i = 0; i < n; ++i) {
+        for (int j = 0; j < n; ++j) {
+            out << v[static_cast<std::size_t>(i) * n + j];
+            out << (j + 1 == n ? '\n' : ' ');
         }
     }
-}
-
-// C = A * B with tiled, thread-parallel i-k-j.
-Matrix multiply(const MatrixData& A, const MatrixData& B) {
-    if (A.n != B.n) {
-        throw std::runtime_error("Matrix sizes differ");
-    }
-
-    const long long n = static_cast<long long>(A.n);
-    Matrix c(A.n * A.n, 0.0);
-
-    const double* a = A.v.data();
-    const double* b = B.v.data();
-    double* out = c.data();
-
-    // Each (ib, jb) pair owns a distinct tile of C, so the collapsed loop is
-    // race free; the k blocks only accumulate into that private tile.
-    #pragma omp parallel for collapse(2) schedule(static)
-    for (long long ib = 0; ib < n; ib += TILE) {
-        for (long long jb = 0; jb < n; jb += TILE) {
-            const long long i_end = std::min(ib + TILE, n);
-            const long long j_end = std::min(jb + TILE, n);
-
-            for (long long kb = 0; kb < n; kb += TILE) {
-                const long long k_end = std::min(kb + TILE, n);
-
-                for (long long i = ib; i < i_end; ++i) {
-                    double* row_c = out + i * n;
-                    const double* row_a = a + i * n;
-
-                    for (long long k = kb; k < k_end; ++k) {
-                        const double a_ik = row_a[k];
-                        const double* row_b = b + k * n;
-
-                        for (long long j = jb; j < j_end; ++j) {
-                            row_c[j] += a_ik * row_b[j];
-                        }
-                    }
-                }
-            }
-        }
-    }
-    return c;
 }
 
 int main(int argc, char** argv) {
-    if (argc < 5) {
-        std::cerr << "Usage: " << argv[0] << " <A> <B> <C> <threads> [metrics_csv]\n";
-        return 2;
-    }
+    MPI_Init(&argc, &argv);
 
+    int rank = 0;
+    int size = 1;
+    MPI_Comm_rank(MPI_COMM_WORLD, &rank);
+    MPI_Comm_size(MPI_COMM_WORLD, &size);
+
+    int rc = 0;
     try {
-        const int threads = std::atoi(argv[4]);
-        if (threads < 1) {
-            throw std::runtime_error("Thread count must be >= 1");
-        }
-        omp_set_num_threads(threads);
-
-        const MatrixData A = read_matrix(argv[1]);
-        const MatrixData B = read_matrix(argv[2]);
-        const std::string out_path = argv[3];
-
-        const auto t0 = std::chrono::steady_clock::now();
-        const Matrix C = multiply(A, B);
-        const auto t1 = std::chrono::steady_clock::now();
-
-        const double ms =
-            std::chrono::duration<double, std::milli>(t1 - t0).count();
-        const double sec = ms / 1000.0;
-        const double n = static_cast<double>(A.n);
-
-        // 2*N^3 floating-point operations in a matrix product
-        const double gflops = (2.0 * n * n * n) / (sec * 1e9);
-
-        write_matrix(out_path, MatrixData{A.n, C});
-
-        std::cout << std::fixed << std::setprecision(3);
-        std::cout << "N=" << A.n
-                  << " threads=" << threads
-                  << " time_ms=" << ms
-                  << " time_s=" << sec
-                  << " gflops=" << gflops << '\n';
-
-        // Optional fifth argument: append a row to a CSV for the sweep script
-        if (argc >= 6) {
-            std::ofstream csv(argv[5], std::ios::app);
-            if (!csv) {
-                throw std::runtime_error("Cannot write csv: " + std::string(argv[5]));
+        if (argc < 4) {
+            if (rank == 0) {
+                std::cerr << "Usage: " << argv[0] << " <A> <B> <C> [metrics_csv]\n";
             }
-            // fixed is required here too, otherwise large values switch to
-            // scientific notation and break the plots and tables
-            csv << std::fixed << A.n << ',' << threads << ','
-                << std::setprecision(3) << ms << ','
-                << std::setprecision(6) << gflops << '\n';
+            MPI_Finalize();
+            return 2;
+        }
+
+        const std::string a_path = argv[1];
+        const std::string b_path = argv[2];
+        const std::string c_path = argv[3];
+        const std::string csv_path = (argc >= 5) ? argv[4] : "";
+
+        // --- input (rank 0 only, excluded from the timing) ---
+        int n = 0;
+        Matrix a_full;
+        Matrix b_full;
+
+        if (rank == 0) {
+            const MatrixData A = read_matrix(a_path);
+            const MatrixData B = read_matrix(b_path);
+            if (A.n != B.n) {
+                throw std::runtime_error("Matrix sizes differ");
+            }
+            n = A.n;
+            a_full = A.v;
+            b_full = B.v;
+        }
+        MPI_Bcast(&n, 1, MPI_INT, 0, MPI_COMM_WORLD);
+
+        if (rank != 0) {
+            b_full.assign(static_cast<std::size_t>(n) * n, 0.0);
+        }
+
+        // --- row blocks: first (n mod size) ranks take one extra row ---
+        const int base_rows = n / size;
+        const int remainder = n % size;
+
+        std::vector<int> row_counts(size), elem_counts(size), elem_displs(size);
+        for (int r = 0; r < size; ++r) {
+            row_counts[r] = base_rows + (r < remainder ? 1 : 0);
+            elem_counts[r] = row_counts[r] * n;
+        }
+        elem_displs[0] = 0;
+        for (int r = 1; r < size; ++r) {
+            elem_displs[r] = elem_displs[r - 1] + elem_counts[r - 1];
+        }
+
+        const int local_rows = row_counts[rank];
+        Matrix a_local(static_cast<std::size_t>(local_rows) * n, 0.0);
+        Matrix c_local(static_cast<std::size_t>(local_rows) * n, 0.0);
+
+        // --- distributed phase ---
+        const double t0 = MPI_Wtime();
+
+        MPI_Bcast(b_full.data(), n * n, MPI_DOUBLE, 0, MPI_COMM_WORLD);
+        MPI_Scatterv(a_full.empty() ? nullptr : a_full.data(),
+                     elem_counts.data(), elem_displs.data(), MPI_DOUBLE,
+                     a_local.data(), local_rows * n, MPI_DOUBLE,
+                     0, MPI_COMM_WORLD);
+
+        const double t1 = MPI_Wtime();
+
+        // local C block = A block * B, cache-friendly i-k-j
+        for (int i = 0; i < local_rows; ++i) {
+            double* row_c = c_local.data() + static_cast<std::size_t>(i) * n;
+            const double* row_a = a_local.data() + static_cast<std::size_t>(i) * n;
+
+            for (int k = 0; k < n; ++k) {
+                const double a_ik = row_a[k];
+                const double* row_b = b_full.data() + static_cast<std::size_t>(k) * n;
+
+                for (int j = 0; j < n; ++j) {
+                    row_c[j] += a_ik * row_b[j];
+                }
+            }
+        }
+
+        const double t2 = MPI_Wtime();
+
+        Matrix c_full;
+        if (rank == 0) {
+            c_full.assign(static_cast<std::size_t>(n) * n, 0.0);
+        }
+        MPI_Gatherv(c_local.data(), local_rows * n, MPI_DOUBLE,
+                    c_full.empty() ? nullptr : c_full.data(),
+                    elem_counts.data(), elem_displs.data(), MPI_DOUBLE,
+                    0, MPI_COMM_WORLD);
+
+        const double t3 = MPI_Wtime();
+
+        // report the slowest rank's compute time, not rank 0's
+        const double local_compute = t2 - t1;
+        double max_compute = 0.0;
+        MPI_Reduce(&local_compute, &max_compute, 1, MPI_DOUBLE, MPI_MAX, 0, MPI_COMM_WORLD);
+
+        if (rank == 0) {
+            write_matrix(c_path, n, c_full);
+
+            const double comm_ms = ((t1 - t0) + (t3 - t2)) * 1000.0;
+            const double compute_ms = max_compute * 1000.0;
+            const double total_ms = (t3 - t0) * 1000.0;
+            const double gflops = (2.0 * n * n * n) / ((t3 - t0) * 1e9);
+
+            std::cout << std::fixed << std::setprecision(3);
+            std::cout << "N=" << n
+                      << " ranks=" << size
+                      << " compute_ms=" << compute_ms
+                      << " comm_ms=" << comm_ms
+                      << " time_ms=" << total_ms
+                      << " gflops=" << gflops << '\n';
+
+            if (!csv_path.empty()) {
+                std::ofstream csv(csv_path, std::ios::app);
+                if (!csv) {
+                    throw std::runtime_error("Cannot write csv: " + csv_path);
+                }
+                csv << std::fixed << n << ',' << size << ','
+                    << std::setprecision(3) << compute_ms << ','
+                    << std::setprecision(3) << comm_ms << ','
+                    << std::setprecision(3) << total_ms << ','
+                    << std::setprecision(6) << gflops << '\n';
+            }
         }
     } catch (const std::exception& e) {
-        std::cerr << "Error: " << e.what() << '\n';
-        return 1;
+        std::cerr << "Error on rank " << rank << ": " << e.what() << '\n';
+        rc = 1;
     }
 
-    return 0;
+    MPI_Finalize();
+    return rc;
 }
