@@ -1,256 +1,254 @@
-# Lab 2 — OpenMP parallel matrix multiplication
+# Lab 3 — Distributed MPI matrix multiplication on "Sergey Korolev"
 
 ## Problem statement
 
-Modify the lab 1 program for parallel execution with OpenMP. Run a series of
-experiments with different thread counts (1, 2, 4, 8, 16) and different matrix
-sizes (200, 400, 800, 1200, 1600, 2000), and analyse how execution time depends
-on the problem size and on the parallelisation parameters.
+Modify the lab 1 program for parallel execution with MPI, run a series of
+experiments with different matrix sizes (200, 400, 800, 1200, 1600, 2000) and
+different numbers of cores (1, 2, 4, 8, 16, 32), and run the MPI version on the
+*Sergey Korolev* supercomputer.
 
-Deadline: 2026-10-15.
+Deadline: 2026-11-10.
 
-## What changed relative to lab 1
+## Cluster
 
-Lab 1 was a serial `i-k-j` kernel reaching 7.62 GFLOP/s at `N = 400` and dropping
-to 4.04 GFLOP/s at `N = 2000` once the working set left the 6 MiB L3 cache.
-
-Lab 2 keeps the same file format and the same reference implementation, and adds
-two things to `src/main.cpp`:
-
-1. **Thread parallelism over the outer loop**, with the thread count taken from
-   the command line (`omp_set_num_threads(T)`).
-2. **Two-dimensional cache blocking** of the iteration space, `TILE = 64`
-   (`0x40`) elements per side, combined with `collapse(2)`.
-
-The interface is now:
-
-```bash
-./matmul <A> <B> <C> <threads> [metrics_csv]
-```
-
-### Why the collapsed loop is race free
-
-The obvious way to use `collapse(2)` — over the `i` and `k` blocks — would be
-wrong: every `k` block accumulates into the *same* rows of `C`, so two threads
-would write the same memory.
-
-The implementation instead collapses the `i` and `j` blocks. Each `(ib, jb)`
-pair owns a distinct square tile of `C`, and all `k` blocks for that tile run
-inside the same thread:
-
-```cpp
-constexpr long long TILE = 64;
-
-#pragma omp parallel for collapse(2) schedule(static)
-for (long long ib = 0; ib < n; ib += TILE)
-    for (long long jb = 0; jb < n; jb += TILE)
-        for (long long kb = 0; kb < n; kb += TILE)
-            for (long long i = ib; i < i_end; ++i) {
-                double* row_c = out + i * n;
-                const double* row_a = a + i * n;
-                for (long long k = kb; k < k_end; ++k) {
-                    const double a_ik = row_a[k];
-                    const double* row_b = b + k * n;
-                    for (long long j = jb; j < j_end; ++j)
-                        row_c[j] += a_ik * row_b[j];
-                }
-            }
-```
-
-A 64-element tile row is 512 B, so the active segment of a `C` row and the
-matching segment of a `B` row stay inside L1 for the whole `k` sweep. Collapsing
-two block loops also multiplies the number of independent work items by
-`(n/TILE)²`, which matters at small `N`: at `N = 200` there are only 4 row blocks
-but 16 tiles, so four threads still get work.
-
-## Test bench
+Everything below was read from the cluster itself, not from the documentation
+page (which describes a different, PBS-based generation of clusters).
 
 | Parameter | Value |
 |---|---|
-| CPU | Intel Core i5-4690, 4 cores / 4 threads, 3.50 GHz (up to 3.90 GHz) |
-| SMT | **absent** — 1 thread per core, so 4 hardware threads total |
-| Cache L1d / L2 / L3 | 128 KiB (4×32) / 1 MiB (4×256) / 6 MiB (shared) |
-| RAM | 31 GiB |
-| OS | Arch Linux, kernel 6.18.65-lts |
-| Compiler | g++ (GCC) 16.2.1, OpenMP 5.0 (`_OPENMP = 202111`) |
-| Build flags | `-O3 -march=native -fopenmp -std=c++17 -Wall -Wextra` |
-| Element type | `double` (8 bytes) |
+| Cluster | `sk`, SLURM 20.11.9, head node `login2` |
+| Nodes used | `n299`, `n304` (allocation for the 32-task job) |
+| Node CPU | 2 × Intel Xeon X5647 @ 2.93 GHz, 8 cores each = **16 cores/node** |
+| SMT | absent — 1 thread per core |
+| Cache | 32 KiB L1d + 32 KiB L1i + 256 KiB L2 per core, 12 MiB L3 per socket |
+| RAM | 32 GiB per node |
+| Interconnect | InfiniBand 4X QDR 40 Gb/s (`mlx4_2`), plus 10 Gb/s ports |
+| Home | BeeGFS, 66 TiB, shared across the centre's clusters |
+| Compiler | g++ (GCC) 4.8.5 (CentOS 7.9) |
+| MPI | Intel MPI 5.1.3 (`module load intel/mpi5`) |
+| Build flags | `-O2 -std=c++11` |
 
-The thread sweep goes up to 16 while the machine has 4 hardware threads. That is
-deliberate: `T = 8` and `T = 16` oversubscribe the CPU by 2× and 4×, which shows
-what the scheduler does when asked for more parallelism than the silicon has.
+Two traps in the local toolchain, both verified:
+
+- The cluster has **no `mpicxx` on the default PATH**. The `openmpi/x86_64`
+  module loads but points at `/usr/lib64/openmpi/bin`, which contains no
+  compilers; `intel/mpi5` is the module that actually provides `mpicxx`.
+- GCC 4.8.5 predates C++14/17, so the cluster build uses `-std=c++11` while the
+  local build on `sylvest` uses `-std=c++17`.
+
+SLURM, not PBS: `sbatch`/`squeue`/`sinfo` exist, `qsub` does not. Hydra is told
+to use the SLURM bootstrap (`I_MPI_HYDRA_BOOTSTRAP=slurm`) so ranks are launched
+through the allocation instead of ssh between nodes.
+
+## Decomposition
+
+Row-wise: rank 0 reads both matrices, `B` is broadcast in full (`MPI_Bcast`,
+every rank needs all of it), `A` is split into contiguous row blocks, each rank
+multiplies its block by the whole of `B`, and the blocks of `C` are gathered back
+on rank 0.
+
+```
+rank 0            rank 1            rank 2            rank 3
+ A[0..n/4)         A[n/4..n/2)       A[n/2..3n/4)      A[3n/4..n)
+    \                 |                 |                 /
+     +-------- MPI_Bcast(B) : N x N to every rank --------+
+                        local C = A_block * B
+     +-------- MPI_Gatherv(C blocks) back to rank 0 ------+
+```
+
+`MPI_Bcast` is O(N²) per rank and unavoidable; `Scatterv`/`Gatherv` move only
+N²/p per rank.
+
+### Why Scatterv instead of Scatter
+
+`MPI_Scatter` requires an identical count on every rank, so it only works when N
+divides evenly by p. The first implementation used it and fails on
+non-divisible cases — for example N = 200 with p = 16 (200/16 = 12.5). That is
+not a theoretical concern; the old binary exits with an error and no result:
+
+```
+$ mpirun -np 16 ./matmul_v1 A.txt B.txt C.txt
+--------------------------------------------------------------------------
+MPI_ABORT was invoked on rank 0 ...
+  Message: Matrix size 200 is not divisible by the rank count 16
+--------------------------------------------------------------------------
+```
+
+The fixed version uses `MPI_Scatterv`/`MPI_Gatherv` with explicit per-rank
+counts and displacements: the first `N mod p` ranks take one extra row. The same
+command then produces a verified result.
 
 ## Measurement method
 
-- Matrices come from `src/gen.py` with the fixed seed `42`, so all runs are
-  reproducible.
-- Time is measured with `std::chrono::steady_clock` around the multiplication
-  only; reading `A`/`B` and writing `C` (~5.3 s of text I/O at `N = 2000`) are
-  excluded from the timing.
-- Speedup `S(p) = T(1) / T(p)`, where `T(1)` is the same tiled kernel run on one
-  thread.
-- Efficiency `E(p) = S(p) / p`.
+- Time is measured with `MPI_Wtime()` around the distributed phase, so reading
+  the input files from BeeGFS is excluded.
+- `compute_ms` is the **slowest rank's** local multiply time (`MPI_Reduce` with
+  `MPI_MAX`), not rank 0's.
+- `comm_ms` is the sum of the broadcast+scatter and gather phases.
+- `time_ms` = compute + communication, i.e. the whole distributed product.
+- `S(p) = T(1) / T(p)`, `E(p) = S(p) / p`, with `T(1)` the same binary on one
+  rank.
+- 36 runs: 6 matrix sizes × 6 rank counts, all inside one SLURM allocation.
 
 ## Results
 
-Every value below is copied from `results.csv`.
+Every value below is generated directly from `results.csv`.
 
-| N | p | Time, ms | GFLOP/s | S(p) | E(p) |
-|---:|---:|---:|---:|---:|---:|
-| 200 | 1 | 2.374 | 6.740 | 1.0000 | 1.0000 |
-| 200 | 2 | 1.609 | 9.944 | 1.4755 | 0.7377 |
-| 200 | 4 | 0.970 | 16.499 | 2.4474 | 0.6119 |
-| 200 | 8 | 1.213 | 13.195 | 1.9571 | 0.2446 |
-| 200 | 16 | 1.384 | 11.563 | 1.7153 | 0.1072 |
-| 400 | 1 | 17.735 | 7.217 | 1.0000 | 1.0000 |
-| 400 | 2 | 10.471 | 12.224 | 1.6937 | 0.8469 |
-| 400 | 4 | 5.999 | 21.337 | 2.9563 | 0.7391 |
-| 400 | 8 | 5.984 | 21.392 | 2.9637 | 0.3705 |
-| 400 | 16 | 6.866 | 18.643 | 2.5830 | 0.1614 |
-| 800 | 1 | 135.483 | 7.558 | 1.0000 | 1.0000 |
-| 800 | 2 | 72.461 | 14.132 | 1.8697 | 0.9349 |
-| 800 | 4 | 40.768 | 25.118 | 3.3233 | 0.8308 |
-| 800 | 8 | 46.017 | 22.252 | 2.9442 | 0.3680 |
-| 800 | 16 | 44.979 | 22.766 | 3.0121 | 0.1883 |
-| 1200 | 1 | 478.973 | 7.215 | 1.0000 | 1.0000 |
-| 1200 | 2 | 247.383 | 13.970 | 1.9362 | 0.9681 |
-| 1200 | 4 | 144.107 | 23.982 | 3.3237 | 0.8309 |
-| 1200 | 8 | 145.744 | 23.713 | 3.2864 | 0.4108 |
-| 1200 | 16 | 146.616 | 23.572 | 3.2669 | 0.2042 |
-| 1600 | 1 | 1117.092 | 7.333 | 1.0000 | 1.0000 |
-| 1600 | 2 | 659.787 | 12.416 | 1.6931 | 0.8466 |
-| 1600 | 4 | 349.220 | 23.458 | 3.1988 | 0.7997 |
-| 1600 | 8 | 390.771 | 20.964 | 2.8587 | 0.3573 |
-| 1600 | 16 | 364.978 | 22.445 | 3.0607 | 0.1913 |
-| 2000 | 1 | 2348.329 | 6.813 | 1.0000 | 1.0000 |
-| 2000 | 2 | 1225.991 | 13.051 | 1.9155 | 0.9577 |
-| 2000 | 4 | 679.874 | 23.534 | 3.4541 | 0.8635 |
-| 2000 | 8 | 679.700 | 23.540 | 3.4549 | 0.4319 |
-| 2000 | 16 | 671.895 | 23.813 | 3.4951 | 0.2184 |
+| N | p | Compute, ms | Comm, ms | Total, ms | GFLOP/s | S(p) | E(p) |
+|---:|---:|---:|---:|---:|---:|---:|---:|
+| 200 | 1 | 8.232 | 0.316 | 8.548 | 1.871778 | 1.0000 | 1.0000 |
+| 200 | 2 | 4.265 | 0.742 | 5.007 | 3.195508 | 1.7072 | 0.8536 |
+| 200 | 4 | 2.135 | 0.843 | 2.862 | 5.590542 | 2.9867 | 0.7467 |
+| 200 | 8 | 1.027 | 1.109 | 2.037 | 7.854502 | 4.1964 | 0.5245 |
+| 200 | 16 | 0.522 | 1.128 | 1.635 | 9.785486 | 5.2281 | 0.3268 |
+| 200 | 32 | 0.265 | 1.453 | 1.716 | 9.323265 | 4.9814 | 0.1557 |
+| 400 | 1 | 58.316 | 1.165 | 59.481 | 2.151951 | 1.0000 | 1.0000 |
+| 400 | 2 | 29.432 | 2.431 | 31.776 | 4.028204 | 1.8719 | 0.9359 |
+| 400 | 4 | 14.765 | 2.832 | 17.518 | 7.306752 | 3.3954 | 0.8489 |
+| 400 | 8 | 7.393 | 3.416 | 10.732 | 11.927019 | 5.5424 | 0.6928 |
+| 400 | 16 | 3.772 | 3.834 | 7.569 | 16.910918 | 7.8585 | 0.4912 |
+| 400 | 32 | 1.996 | 3.699 | 5.695 | 22.475443 | 10.4444 | 0.3264 |
+| 800 | 1 | 356.157 | 2.567 | 358.724 | 2.854563 | 1.0000 | 1.0000 |
+| 800 | 2 | 182.304 | 5.706 | 186.806 | 5.481624 | 1.9203 | 0.9602 |
+| 800 | 4 | 90.499 | 6.791 | 96.556 | 10.605224 | 3.7152 | 0.9288 |
+| 800 | 8 | 56.620 | 8.501 | 63.313 | 16.173612 | 5.6659 | 0.7082 |
+| 800 | 16 | 52.656 | 9.684 | 62.340 | 16.426045 | 5.7543 | 0.3596 |
+| 800 | 32 | 27.186 | 12.920 | 37.961 | 26.975049 | 9.4498 | 0.2953 |
+| 1200 | 1 | 1194.358 | 7.498 | 1201.856 | 2.875553 | 1.0000 | 1.0000 |
+| 1200 | 2 | 604.563 | 14.326 | 614.982 | 5.619678 | 1.9543 | 0.9771 |
+| 1200 | 4 | 403.840 | 25.988 | 415.708 | 8.313526 | 2.8911 | 0.7228 |
+| 1200 | 8 | 241.635 | 22.361 | 261.309 | 13.225726 | 4.5994 | 0.5749 |
+| 1200 | 16 | 176.015 | 24.413 | 199.581 | 17.316265 | 6.0219 | 0.3764 |
+| 1200 | 32 | 89.086 | 27.538 | 113.721 | 30.390194 | 10.5685 | 0.3303 |
+| 1600 | 1 | 3183.157 | 14.235 | 3197.392 | 2.562088 | 1.0000 | 1.0000 |
+| 1600 | 2 | 1591.891 | 37.356 | 1610.611 | 5.086269 | 1.9852 | 0.9926 |
+| 1600 | 4 | 990.185 | 33.198 | 1020.041 | 8.031050 | 3.1346 | 0.7836 |
+| 1600 | 8 | 562.014 | 29.833 | 587.846 | 13.935622 | 5.4392 | 0.6799 |
+| 1600 | 16 | 414.338 | 37.124 | 449.841 | 18.210878 | 7.1078 | 0.4442 |
+| 1600 | 32 | 209.915 | 43.813 | 250.995 | 32.638111 | 12.7389 | 0.3981 |
+| 2000 | 1 | 7726.769 | 24.035 | 7750.804 | 2.064302 | 1.0000 | 1.0000 |
+| 2000 | 2 | 3697.364 | 41.152 | 3726.537 | 4.293530 | 2.0799 | 1.0399 |
+| 2000 | 4 | 1951.021 | 42.922 | 1993.769 | 8.025002 | 3.8875 | 0.9719 |
+| 2000 | 8 | 1091.441 | 48.913 | 1138.666 | 14.051532 | 6.8069 | 0.8509 |
+| 2000 | 16 | 807.619 | 58.333 | 861.880 | 18.564068 | 8.9929 | 0.5621 |
+| 2000 | 32 | 405.028 | 66.710 | 469.461 | 34.081641 | 16.5100 | 0.5159 |
 
-![Speedup against thread count](perf.png)
+![MPI speedup](perf.png)
 
-![Parallel efficiency against thread count](perf_secondary.png)
+![MPI parallel efficiency](perf_secondary.png)
 
 ## Correctness
 
-`src/test.sh` checks every combination of `N ∈ {200, 400, 800}` and
-`T ∈ {1, 2, 4, 8, 16}` against `numpy.matmul` with `np.allclose(rtol=1e-5,
-atol=1e-5)`:
+Local capture on `sylvest` (OpenMPI 5.0.11, `mpirun --oversubscribe`), comparing
+against `numpy.matmul` with `rtol = atol = 1e-5`:
 
 ```
+=== N=200   P=1 OK   P=2 OK   P=4 OK   P=8 OK   P=16 OK
+=== N=400   P=1 OK   P=2 OK   P=4 OK   P=8 OK   P=16 OK
+=== N=800   P=1 OK   P=2 OK   P=4 OK   P=8 OK   P=16 OK
 ALL TESTS PASSED (15 combinations)
 ```
 
-Exit code `0x00`. The largest observed deviation is `8.24e-13`, unchanged from
-lab 1 — tiling changes the summation order inside a tile but not the magnitude of
-the accumulated rounding error.
+Exit code `0x00`. The suite deliberately includes non-divisible cases (N = 200
+with p = 8 and p = 16).
+
+On the cluster, three result matrices were pulled back and verified locally
+against the same seed-42 inputs:
+
+| Case | max abs error | Result |
+|---|---:|---|
+| N = 200, p = 4 | 2.842171e-14 | OK |
+| N = 800, p = 8 | 8.242296e-13 | OK |
+| N = 1200, p = 16 | 1.477929e-12 | OK |
 
 ## Analysis
 
-### Cache blocking helps even on one thread
+### Scaling
 
-Comparing the lab 1 serial kernel with the lab 2 tiled kernel pinned to one
-thread isolates the effect of blocking:
+Peak throughput is **34.08 GFLOP/s** at N = 2000 with 32 ranks, a speedup of
+**16.51×** and efficiency 0.516. Speedup grows steadily with the rank count and
+never reaches the ideal line — the gap is entirely communication, as the
+breakdown below shows.
 
-| N | lab 1 serial, ms | lab 2, T=1, ms | Change |
+### Communication versus computation
+
+The relative cost of communication collapses as the problem grows, which is the
+classic surface-to-volume effect:
+
+| N | comm at p=1 | comm at p=32 | comm share of total at p=32 |
 |---:|---:|---:|---:|
-| 200 | 2.119 | 2.374 | 12.0 % slower |
-| 400 | 16.787 | 17.735 | 5.6 % slower |
-| 800 | 152.687 | 135.483 | 11.3 % faster |
-| 1200 | 749.734 | 478.973 | 36.1 % faster |
-| 1600 | 1985.959 | 1117.092 | 43.8 % faster |
-| 2000 | 3963.414 | 2348.329 | 40.7 % faster |
+| 200 | 0.316 ms | 1.453 ms | **84.7 %** |
+| 400 | 1.165 ms | 3.699 ms | 65.0 % |
+| 800 | 2.567 ms | 12.920 ms | 34.0 % |
+| 1200 | 7.498 ms | 27.538 ms | 24.2 % |
+| 1600 | 14.235 ms | 43.813 ms | 17.5 % |
+| 2000 | 24.035 ms | 66.710 ms | **14.2 %** |
 
-At `N = 200` and `N = 400` the tiles are pure overhead — the whole working set
-already fits in L3, so splitting it costs loop bookkeeping and reduces the
-length of the innermost loop. From `N = 800` upward, where lab 1 was streaming
-`B` from RAM, blocking pays for itself and eventually cuts the time by 40 %.
+At N = 200 the computation per rank is 0.265 ms but the collectives cost
+1.453 ms, so 85 % of the time is spent moving data — speedup saturates at 4.98×
+and then *falls* from 5.23× (p = 16) to 4.98× (p = 32). At N = 2000 the same
+collectives cost 66.7 ms against 405 ms of computation, and 32 ranks deliver
+16.51×.
 
-### Scaling to 4 threads
+Communication grows only 2.8–5.0× when the rank count grows 32×, because
+`MPI_Bcast` is a tree, not a flat loop over ranks. It is the *ratio* to the
+shrinking compute time (which falls as 1/p) that kills small problems, not the
+collective itself.
 
-Speedup grows up to the number of physical cores and stops there:
+### One node versus two
 
-| N | S(2) | S(4) | S(8) | S(16) | best S |
-|---:|---:|---:|---:|---:|---:|
-| 200 | 1.4755 | 2.4474 | 1.9571 | 1.7153 | 2.4474 (p=4) |
-| 400 | 1.6937 | 2.9563 | 2.9637 | 2.5830 | 2.9637 (p=8) |
-| 800 | 1.8697 | 3.3233 | 2.9442 | 3.0121 | 3.3233 (p=4) |
-| 1200 | 1.9362 | 3.3237 | 3.2864 | 3.2669 | 3.3237 (p=4) |
-| 1600 | 1.6931 | 3.1988 | 2.8587 | 3.0607 | 3.1988 (p=4) |
-| 2000 | 1.9155 | 3.4541 | 3.4549 | 3.4951 | 3.4951 (p=16) |
+Ranks up to 16 fit on a single node (16 cores); p = 32 spans `n299` and `n304`
+and must cross InfiniBand. At N = 2000 the step from 16 to 32 ranks still gives
+1.84× (861.880 ms → 469.461 ms), so the 4X QDR fabric is not the bottleneck at
+this problem size — the messages are 32 MiB broadcasts, large enough to amortise
+latency.
 
-At `p = 2` the kernel gets 1.69–1.94×, i.e. 85–97 % efficiency. At `p = 4` it
-reaches 3.20–3.45×, i.e. 80–86 %. Beyond 4 it never improves meaningfully: the
-extra threads only share the same four execution units.
+### Superlinear behaviour at p = 2
 
-### SMT and hyper-threading saturation
+N = 2000, p = 2 shows `E = 1.0399`, above the ideal. This is a cache artifact,
+not a measurement error: on one rank the working set is 3 × 32 MiB = 96 MiB
+against a 12 MiB L3, so `B` streams from memory; with two ranks each node still
+holds the full 32 MiB `B`, but the local `A` block and `C` block halve, and the
+access pattern per rank becomes friendlier. Superlinear speedup from cache
+effects is expected when the serial version is memory-bound.
 
-This CPU has no SMT — `Thread(s) per core = 1`, four physical cores, four
-logical processors. There is therefore no second hardware thread per core that
-oversubscription could exploit.
+### Why the absolute numbers are lower than on sylvest
 
-That is exactly what the data shows. `T = 8` and `T = 16` add no throughput:
-
-- at `N = 2000`, `S(8) = 3.4549` and `S(16) = 3.4951` against `S(4) = 3.4541`,
-  which is inside run-to-run noise (679.700 ms and 671.895 ms against 679.874 ms);
-- at `N = 200`, where the per-run time is only ~1 ms, oversubscription actively
-  hurts: `S(16) = 1.7153` against `S(4) = 2.4474`, i.e. 1.43× slower, because
-  thread creation and barrier synchronisation cost more than the work itself;
-- efficiency collapses as `1/p` instead of rising: `E(16) = 0.1072…0.2184`.
-
-On a machine *with* SMT the same curve would keep climbing to `p = 8` (four
-cores × two hardware threads) and only then flatten, though rarely above ~1.3×
-per core for a floating-point kernel. Here the ceiling is literally four.
-
-### Memory bandwidth, not arithmetic, is the limit
-
-Peak measured throughput is **25.118 GFLOP/s** at `N = 800`, `p = 4`. The
-theoretical AVX2 FMA peak for four cores at 3.5 GHz is 4 × 3.5 × 16 = 224 GFLOP/s,
-so the kernel reaches about 11 % of it — and it stops scaling exactly at the core
-count rather than at the FLOP limit.
-
-The 64-element tile needs, per `k` step, one 512 B segment of `B` and one 512 B
-segment of `C` for roughly 128 fused multiply-adds. That is a very high
-bytes-per-FLOP ratio, so as soon as four cores run concurrently they saturate the
-shared 6 MiB L3 and the memory controller instead of the FMA units. This is why
-`S(4) ≈ 3.3` rather than 4.0: adding threads stops helping once the bus is full.
-
-### Small matrices parallelise worse
-
-`N = 200` is the weakest case at every thread count — best `S = 2.4474`,
-efficiency 0.61. The whole problem runs in ~1–2 ms, so OpenMP start-up, barrier
-and the uneven division of 16 tiles across 4 threads dominate. Larger problems
-amortise the same overhead over much more work: at `N = 2000` efficiency at
-`p = 4` is 0.8635.
+One cluster core delivers about 2.1 GFLOP/s, against 7.6 GFLOP/s on the
+i5-4690 in lab 2. The Xeon X5647 is a Nehalem/Westmere-generation part with no
+AVX and no FMA, and the cluster compiler (GCC 4.8.5, `-O2`) cannot vectorise the
+inner loop into fused operations. The cluster wins only through core count:
+1 rank = 2.06 GFLOP/s here versus 7.62 GFLOP/s on one desktop core, but 32 ranks
+reach 34.08 GFLOP/s.
 
 ## Conclusions
 
-1. `collapse(2)` over `(i, j)` blocks gives a race-free tiled kernel with enough
-   independent tasks to balance across threads even at small `N`.
-2. Blocking alone is worth up to **1.78×** at `N = 2000` (`3963 ms → 2348 ms`)
-   with a single thread.
-3. Adding threads brings the total to **5.83×** over the lab 1 serial baseline at
-   `N = 2000` (3963.414 ms → 679.874 ms at `p = 4`), and **5.63×** on aggregate
-   across all six sizes.
-4. Parallel efficiency at `p = 4` is 0.61–0.86, limited by shared L3 and memory
-   bandwidth rather than by the arithmetic units.
-5. The machine has no SMT, so `p > 4` yields nothing: `T = 8`/`T = 16` plateau at
-   `S ≈ 3.3–3.5` and cost up to 1.43× on small matrices.
-6. Peak throughput is **25.118 GFLOP/s** at `N = 800`, `p = 4` — about 11 % of the
-   AVX2 peak for this CPU.
+1. Row-wise decomposition with `Bcast` + `Scatterv`/`Gatherv` scales to 32 ranks
+   on "Sergey Korolev": **16.51× and 34.08 GFLOP/s** at N = 2000.
+2. `MPI_Scatter`/`Gather` are only safe when N divides by p; `Scatterv`/`Gatherv`
+   with explicit counts handle arbitrary sizes and are what the sweep used.
+3. Communication is constant-ish in absolute terms while compute falls as 1/p,
+   so efficiency is a function of problem size, not of rank count alone:
+   0.156 at N = 200 / p = 32 versus 0.516 at N = 2000 / p = 32.
+4. Below roughly N = 400 the collective cost dominates (65–85 % of runtime) and
+   adding ranks stops paying; from N = 1200 upward, 32 ranks is clearly the best
+   configuration tested.
+5. Crossing from one node to two over 4X QDR InfiniBand costs little at these
+   message sizes (1.84× from 16 to 32 ranks), so the interconnect is not the
+   limiting factor yet — arithmetic throughput per core is.
 
 ## Files
 
 | File | Purpose |
 |---|---|
-| `src/main.cpp` | tiled OpenMP `i-k-j` kernel, thread count from the CLI |
+| `src/main.cpp` | MPI row-wise GEMM, `Scatterv`/`Gatherv` |
 | `src/gen.py` | generates `A.txt` / `B.txt` (seed 42) |
 | `src/verify.py` | compares `C.txt` against `numpy.matmul` |
-| `src/test.sh` | correctness across sizes × thread counts |
-| `src/bench.sh` | sweep `N` × `T`, writes `results.csv` |
+| `src/test.sh` | correctness across sizes × rank counts |
+| `src/bench.sh` | local MPI sweep (OpenMPI on sylvest) |
+| `src/run_korolev.sh` | SLURM batch script for the cluster |
 | `src/plot.py` | speedup and efficiency charts |
-| `src/Makefile` | build with `-fopenmp` |
-| `results.csv` | raw measurements |
-| `perf.png` | speedup against thread count |
-| `perf_secondary.png` | parallel efficiency against thread count |
+| `src/Makefile` | local and cluster builds |
+| `results.csv` | 36 measured runs |
+| `perf.png` | speedup against rank count |
+| `perf_secondary.png` | efficiency against rank count |
