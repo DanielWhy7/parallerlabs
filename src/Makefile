@@ -1,28 +1,26 @@
-# Lab 3 — distributed MPI matrix multiplication.
-# Local build (OpenMPI):   make
-# Cluster build (IMPI):    make cluster
+# Lab 4 — CUDA matrix multiplication on the RTX 5060.
+# Build: make        Run: ./matmul <naive|tiled> A.txt B.txt C.txt <block>
 
-# GNU make predefines CXX as g++, so "?=" would never pick mpicxx here.
-# A plain "=" still lets the command line win: make CXX=g++ ...
-CXX      = mpicxx
-CXXFLAGS ?= -O3 -march=native -std=c++17 -Wall -Wextra
-TARGET    = matmul
-SRC       = main.cpp
+NVCC      ?= /opt/cuda/bin/nvcc
+NVCCFLAGS ?= -O3 -std=c++17 -arch=native -Xcompiler -Wall
+TARGET     = matmul
+SRC        = main.cu
 
-.PHONY: all clean run cluster
+.PHONY: all clean run info
 
 all: $(TARGET)
 
 $(TARGET): $(SRC)
-	$(CXX) $(CXXFLAGS) -o $(TARGET) $(SRC)
+	$(NVCC) $(NVCCFLAGS) -o $(TARGET) $(SRC)
 
-# The cluster compiler is GCC 4.8.5, which has no C++17 and no AVX to target.
-cluster: $(SRC)
-	$(CXX) -O2 -std=c++11 -o $(TARGET) $(SRC)
+# What the toolkit and the card actually are
+info:
+	@$(NVCC) --version | tail -2
+	@nvidia-smi --query-gpu=name,compute_cap,memory.total --format=csv,noheader
 
 run: $(TARGET)
 	../labenv/bin/python gen.py 400 --out .
-	mpirun -np 4 ./$(TARGET) A.txt B.txt C.txt
+	./$(TARGET) tiled A.txt B.txt C.txt 16
 
 clean:
 	rm -f $(TARGET)
