@@ -27,7 +27,7 @@ for n in $SIZES; do
   echo "=== N=$n"
   "$PY" gen.py "$n" --out "$WORK" >/dev/null
 
-  for k in naive; do
+  for k in naive tiled; do
     for b in $BLOCKS; do
       runs=$((runs + 1))
       ./matmul "$k" "$WORK/A.txt" "$WORK/B.txt" "$WORK/C.txt" "$b" >/dev/null

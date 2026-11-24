@@ -1,9 +1,15 @@
 // Lab 4: CUDA matrix multiplication on the RTX 5060 (Blackwell, sm_120).
 //
-// First version: a naive kernel, one thread per element of C, with double
-// precision so the numbers stay comparable with labs 1-3. Time is measured with
-// CUDA events around the kernel; the host-to-device copy is timed separately
-// because at these sizes the PCIe transfer is a large part of the wall clock.
+// Two kernels over double precision, so the numbers stay directly comparable
+// with the serial (lab 1), OpenMP (lab 2) and MPI (lab 3) versions:
+//
+//   matmulNaive        one thread per element of C, every operand read from
+//                      global memory inside the k loop
+//   matmulTiled<TILE>  shared-memory tiles of A and B, filled cooperatively,
+//                      with boundary guards so any N works
+//
+// Timing is split with CUDA events into host-to-device, kernel, and
+// device-to-host phases, so the PCIe cost is visible separately from compute.
 //
 // Matrix file format: the first line is the dimension N, followed by N lines of
 // N values each.
@@ -12,6 +18,7 @@
 
 #include <cstdio>
 #include <cstdlib>
+#include <cstring>
 #include <fstream>
 #include <iomanip>
 #include <iostream>
@@ -29,6 +36,9 @@
         }                                                                     \
     } while (0)
 
+// ---------------------------------------------------------------- kernels
+
+// Naive: one thread per element of C, no reuse, uncoalesced reads of B.
 __global__ void matmulNaive(const double* __restrict__ A,
                             const double* __restrict__ B,
                             double* __restrict__ C, int n) {
@@ -44,6 +54,47 @@ __global__ void matmulNaive(const double* __restrict__ A,
     }
     C[row * n + col] = acc;
 }
+
+// Tiled: each block loads TILE x TILE tiles of A and B into shared memory and
+// reuses every loaded element TILE times.
+template <int TILE>
+__global__ void matmulTiled(const double* __restrict__ A,
+                            const double* __restrict__ B,
+                            double* __restrict__ C, int n) {
+    __shared__ double As[TILE][TILE];
+    __shared__ double Bs[TILE][TILE];
+
+    const int tx = threadIdx.x;
+    const int ty = threadIdx.y;
+    const int row = blockIdx.y * TILE + ty;
+    const int col = blockIdx.x * TILE + tx;
+
+    double acc = 0.0;
+    const int tiles = (n + TILE - 1) / TILE;
+
+    for (int t = 0; t < tiles; ++t) {
+        const int a_col = t * TILE + tx;
+        const int b_row = t * TILE + ty;
+
+        // boundary guards: zero-fill outside the matrix
+        As[ty][tx] = (row < n && a_col < n) ? A[row * n + a_col] : 0.0;
+        Bs[ty][tx] = (b_row < n && col < n) ? B[b_row * n + col] : 0.0;
+
+        __syncthreads();
+
+        for (int i = 0; i < TILE; ++i) {
+            acc += As[ty][i] * Bs[i][tx];
+        }
+
+        __syncthreads();
+    }
+
+    if (row < n && col < n) {
+        C[row * n + col] = acc;
+    }
+}
+
+// ---------------------------------------------------------------- host I/O
 
 struct MatrixData {
     int n;
@@ -87,18 +138,29 @@ void write_matrix(const std::string& path, int n, const std::vector<double>& v) 
     }
 }
 
+// ---------------------------------------------------------------- driver
+
 int main(int argc, char** argv) {
-    if (argc < 5) {
-        std::cerr << "Usage: " << argv[0] << " <A> <B> <C> <block: 8|16|32> [metrics_csv]\n";
+    if (argc < 6) {
+        std::cerr << "Usage: " << argv[0]
+                  << " <naive|tiled> <A> <B> <C|-> <block: 8|16|32> [metrics_csv]\n";
         return 2;
     }
 
     try {
-        const std::string a_path = argv[1];
-        const std::string b_path = argv[2];
-        const std::string c_path = argv[3];
-        const int block = std::atoi(argv[4]);
-        const std::string csv_path = (argc >= 6) ? argv[5] : "";
+        const std::string kernel = argv[1];
+        const std::string a_path = argv[2];
+        const std::string b_path = argv[3];
+        const std::string c_path = argv[4];
+        const int block = std::atoi(argv[5]);
+        const std::string csv_path = (argc >= 7) ? argv[6] : "";
+
+        if (kernel != "naive" && kernel != "tiled") {
+            throw std::runtime_error("kernel must be 'naive' or 'tiled'");
+        }
+        if (block != 8 && block != 16 && block != 32) {
+            throw std::runtime_error("block must be 8, 16 or 32");
+        }
 
         const MatrixData A = read_matrix(a_path);
         const MatrixData B = read_matrix(b_path);
@@ -113,43 +175,81 @@ int main(int argc, char** argv) {
         CUDA_CHECK(cudaMalloc(&dB, bytes));
         CUDA_CHECK(cudaMalloc(&dC, bytes));
 
-        cudaEvent_t h0, h1, k0, k1;
-        CUDA_CHECK(cudaEventCreate(&h0));
-        CUDA_CHECK(cudaEventCreate(&h1));
-        CUDA_CHECK(cudaEventCreate(&k0));
-        CUDA_CHECK(cudaEventCreate(&k1));
+        cudaEvent_t e0, e1, e2, e3, e4, e5;
+        CUDA_CHECK(cudaEventCreate(&e0));
+        CUDA_CHECK(cudaEventCreate(&e1));
+        CUDA_CHECK(cudaEventCreate(&e2));
+        CUDA_CHECK(cudaEventCreate(&e3));
+        CUDA_CHECK(cudaEventCreate(&e4));
+        CUDA_CHECK(cudaEventCreate(&e5));
 
-        CUDA_CHECK(cudaEventRecord(h0));
+        // --- host to device ---
+        CUDA_CHECK(cudaEventRecord(e0));
         CUDA_CHECK(cudaMemcpy(dA, A.v.data(), bytes, cudaMemcpyHostToDevice));
         CUDA_CHECK(cudaMemcpy(dB, B.v.data(), bytes, cudaMemcpyHostToDevice));
-        CUDA_CHECK(cudaEventRecord(h1));
+        CUDA_CHECK(cudaEventRecord(e1));
 
+        // --- kernel ---
         const dim3 threads(block, block);
         const dim3 grid((n + block - 1) / block, (n + block - 1) / block);
 
-        CUDA_CHECK(cudaEventRecord(k0));
-        matmulNaive<<<grid, threads>>>(dA, dB, dC, n);
+        CUDA_CHECK(cudaEventRecord(e2));
+        if (kernel == "naive") {
+            matmulNaive<<<grid, threads>>>(dA, dB, dC, n);
+        } else if (block == 8) {
+            matmulTiled<8><<<grid, threads>>>(dA, dB, dC, n);
+        } else if (block == 16) {
+            matmulTiled<16><<<grid, threads>>>(dA, dB, dC, n);
+        } else {
+            matmulTiled<32><<<grid, threads>>>(dA, dB, dC, n);
+        }
         CUDA_CHECK(cudaGetLastError());
-        CUDA_CHECK(cudaEventRecord(k1));
-        CUDA_CHECK(cudaEventSynchronize(k1));
+        CUDA_CHECK(cudaEventRecord(e3));
+        CUDA_CHECK(cudaEventSynchronize(e3));
 
+        // --- device to host ---
         std::vector<double> C(static_cast<std::size_t>(n) * n);
+        CUDA_CHECK(cudaEventRecord(e4));
         CUDA_CHECK(cudaMemcpy(C.data(), dC, bytes, cudaMemcpyDeviceToHost));
-        write_matrix(c_path, n, C);
+        CUDA_CHECK(cudaEventRecord(e5));
+        CUDA_CHECK(cudaEventSynchronize(e5));
 
-        float kernel_ms = 0.0f, h2d_ms = 0.0f;
-        CUDA_CHECK(cudaEventElapsedTime(&kernel_ms, k0, k1));
-        CUDA_CHECK(cudaEventElapsedTime(&h2d_ms, h0, h1));
+        const double kernel_ms = [&] {
+            float ms = 0.0f;
+            CUDA_CHECK(cudaEventElapsedTime(&ms, e2, e3));
+            return static_cast<double>(ms);
+        }();
+        const double h2d_ms = [&] {
+            float ms = 0.0f;
+            CUDA_CHECK(cudaEventElapsedTime(&ms, e0, e1));
+            return static_cast<double>(ms);
+        }();
+        const double d2h_ms = [&] {
+            float ms = 0.0f;
+            CUDA_CHECK(cudaEventElapsedTime(&ms, e4, e5));
+            return static_cast<double>(ms);
+        }();
 
+        // "-" means benchmark-only: skip the text dump, which costs more
+        // than the kernel itself once N reaches a few thousand
+        if (c_path != "-") {
+            write_matrix(c_path, n, C);
+        }
+
+        const double transfer_ms = h2d_ms + d2h_ms;
+        const double total_ms = transfer_ms + kernel_ms;
         const double flops = 2.0 * n * n * n;
-        const double gflops = flops / (static_cast<double>(kernel_ms) * 1e6);
+        const double gflops = flops / (kernel_ms * 1e6);
 
         std::cout << std::fixed << std::setprecision(3);
         std::cout << "N=" << n
-                  << " kernel=naive"
+                  << " kernel=" << kernel
                   << " block=" << block
                   << " kernel_ms=" << kernel_ms
                   << " h2d_ms=" << h2d_ms
+                  << " d2h_ms=" << d2h_ms
+                  << " transfer_ms=" << transfer_ms
+                  << " total_ms=" << total_ms
                   << " gflops=" << gflops << '\n';
 
         if (!csv_path.empty()) {
@@ -157,16 +257,21 @@ int main(int argc, char** argv) {
             if (!csv) {
                 throw std::runtime_error("Cannot write csv: " + csv_path);
             }
-            csv << std::fixed << n << ",naive," << block << ','
+            csv << std::fixed << n << ',' << kernel << ',' << block << ','
                 << std::setprecision(4) << kernel_ms << ','
                 << std::setprecision(4) << h2d_ms << ','
+                << std::setprecision(4) << d2h_ms << ','
+                << std::setprecision(4) << transfer_ms << ','
+                << std::setprecision(4) << total_ms << ','
                 << std::setprecision(3) << gflops << '\n';
         }
 
-        CUDA_CHECK(cudaEventDestroy(h0));
-        CUDA_CHECK(cudaEventDestroy(h1));
-        CUDA_CHECK(cudaEventDestroy(k0));
-        CUDA_CHECK(cudaEventDestroy(k1));
+        CUDA_CHECK(cudaEventDestroy(e0));
+        CUDA_CHECK(cudaEventDestroy(e1));
+        CUDA_CHECK(cudaEventDestroy(e2));
+        CUDA_CHECK(cudaEventDestroy(e3));
+        CUDA_CHECK(cudaEventDestroy(e4));
+        CUDA_CHECK(cudaEventDestroy(e5));
         CUDA_CHECK(cudaFree(dA));
         CUDA_CHECK(cudaFree(dB));
         CUDA_CHECK(cudaFree(dC));
