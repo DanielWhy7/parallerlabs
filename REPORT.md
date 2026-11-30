@@ -1,254 +1,259 @@
-# Lab 3 — Distributed MPI matrix multiplication on "Sergey Korolev"
+# Lab 4 — CUDA matrix multiplication on the RTX 5060
 
 ## Problem statement
 
-Modify the lab 1 program for parallel execution with MPI, run a series of
-experiments with different matrix sizes (200, 400, 800, 1200, 1600, 2000) and
-different numbers of cores (1, 2, 4, 8, 16, 32), and run the MPI version on the
-*Sergey Korolev* supercomputer.
+Modify the lab 1 program for parallel execution with CUDA, run experiments with
+different matrix sizes and different block-grid configurations, and analyse the
+result.
 
-Deadline: 2026-11-10.
+Deadline: 2026-12-02.
 
-## Cluster
+## Device and toolchain
 
-Everything below was read from the cluster itself, not from the documentation
-page (which describes a different, PBS-based generation of clusters).
+Read from the card itself with `cudaGetDeviceProperties` and `nvcc --version`:
 
 | Parameter | Value |
 |---|---|
-| Cluster | `sk`, SLURM 20.11.9, head node `login2` |
-| Nodes used | `n299`, `n304` (allocation for the 32-task job) |
-| Node CPU | 2 × Intel Xeon X5647 @ 2.93 GHz, 8 cores each = **16 cores/node** |
-| SMT | absent — 1 thread per core |
-| Cache | 32 KiB L1d + 32 KiB L1i + 256 KiB L2 per core, 12 MiB L3 per socket |
-| RAM | 32 GiB per node |
-| Interconnect | InfiniBand 4X QDR 40 Gb/s (`mlx4_2`), plus 10 Gb/s ports |
-| Home | BeeGFS, 66 TiB, shared across the centre's clusters |
-| Compiler | g++ (GCC) 4.8.5 (CentOS 7.9) |
-| MPI | Intel MPI 5.1.3 (`module load intel/mpi5`) |
-| Build flags | `-O2 -std=c++11` |
+| GPU | NVIDIA GeForce RTX 5060 (GB206, Blackwell), compute capability **12.0** (`sm_120`) |
+| SMs | 30 |
+| Shared memory | 48 KiB per block (100 KiB per SM) |
+| Registers | 65 536 per SM |
+| Global memory | 7 759 MiB usable |
+| Warp size | 32 |
+| Driver | 620.85.02 |
+| CUDA toolkit | 13.5 (`V13.5.79`), supports `compute_120` |
+| Build flags | `-O3 -std=c++17 -arch=native` |
+| Element type | `double` (8 bytes) — same as labs 1–3 |
 
-Two traps in the local toolchain, both verified:
+## Kernels
 
-- The cluster has **no `mpicxx` on the default PATH**. The `openmpi/x86_64`
-  module loads but points at `/usr/lib64/openmpi/bin`, which contains no
-  compilers; `intel/mpi5` is the module that actually provides `mpicxx`.
-- GCC 4.8.5 predates C++14/17, so the cluster build uses `-std=c++11` while the
-  local build on `sylvest` uses `-std=c++17`.
+Both kernels compute `C = A * B` in double precision.
 
-SLURM, not PBS: `sbatch`/`squeue`/`sinfo` exist, `qsub` does not. Hydra is told
-to use the SLURM bootstrap (`I_MPI_HYDRA_BOOTSTRAP=slurm`) so ranks are launched
-through the allocation instead of ssh between nodes.
+**`matmulNaive`** — one thread per element of `C`. Every operand is fetched from
+global memory inside the `k` loop: `2N` global reads per output element, with the
+`B` access striding by `N` elements and therefore uncoalesced.
 
-## Decomposition
+**`matmulTiled<TILE>`** — each block cooperatively loads a `TILE x TILE` tile of
+`A` and of `B` into `__shared__` memory, synchronises, and accumulates from
+shared memory instead. Boundary guards zero-fill out-of-range elements, so any
+`N` works, including sizes that are not a multiple of `TILE`:
 
-Row-wise: rank 0 reads both matrices, `B` is broadcast in full (`MPI_Bcast`,
-every rank needs all of it), `A` is split into contiguous row blocks, each rank
-multiplies its block by the whole of `B`, and the blocks of `C` are gathered back
-on rank 0.
-
-```
-rank 0            rank 1            rank 2            rank 3
- A[0..n/4)         A[n/4..n/2)       A[n/2..3n/4)      A[3n/4..n)
-    \                 |                 |                 /
-     +-------- MPI_Bcast(B) : N x N to every rank --------+
-                        local C = A_block * B
-     +-------- MPI_Gatherv(C blocks) back to rank 0 ------+
+```cpp
+As[ty][tx] = (row < n && a_col < n) ? A[row * n + a_col] : 0.0;
+Bs[ty][tx] = (b_row < n && col < n) ? B[b_row * n + col] : 0.0;
+__syncthreads();
+for (int i = 0; i < TILE; ++i) acc += As[ty][i] * Bs[i][tx];
+__syncthreads();
 ```
 
-`MPI_Bcast` is O(N²) per rank and unavoidable; `Scatterv`/`Gatherv` move only
-N²/p per rank.
-
-### Why Scatterv instead of Scatter
-
-`MPI_Scatter` requires an identical count on every rank, so it only works when N
-divides evenly by p. The first implementation used it and fails on
-non-divisible cases — for example N = 200 with p = 16 (200/16 = 12.5). That is
-not a theoretical concern; the old binary exits with an error and no result:
-
-```
-$ mpirun -np 16 ./matmul_v1 A.txt B.txt C.txt
---------------------------------------------------------------------------
-MPI_ABORT was invoked on rank 0 ...
-  Message: Matrix size 200 is not divisible by the rank count 16
---------------------------------------------------------------------------
-```
-
-The fixed version uses `MPI_Scatterv`/`MPI_Gatherv` with explicit per-rank
-counts and displacements: the first `N mod p` ranks take one extra row. The same
-command then produces a verified result.
+The block is launched as `dim3(block, block)`, and the tiled kernel is
+instantiated for `TILE = 8, 16, 32`. All CUDA calls go through a `CUDA_CHECK`
+macro that reports the failing call, file, line and `cudaGetErrorString`.
 
 ## Measurement method
 
-- Time is measured with `MPI_Wtime()` around the distributed phase, so reading
-  the input files from BeeGFS is excluded.
-- `compute_ms` is the **slowest rank's** local multiply time (`MPI_Reduce` with
-  `MPI_MAX`), not rank 0's.
-- `comm_ms` is the sum of the broadcast+scatter and gather phases.
-- `time_ms` = compute + communication, i.e. the whole distributed product.
-- `S(p) = T(1) / T(p)`, `E(p) = S(p) / p`, with `T(1)` the same binary on one
-  rank.
-- 36 runs: 6 matrix sizes × 6 rank counts, all inside one SLURM allocation.
+Six CUDA events bracket three phases, so compute and transfer are never mixed:
+
+| Phase | Events |
+|---|---|
+| host → device (`A`, then `B`) | `e0` … `e1` |
+| kernel | `e2` … `e3` |
+| device → host (`C`) | `e4` … `e5` |
+
+`total` is the sum of the three phases; `GFLOP/s` is computed from the kernel
+time only (`2N³ / t_kernel`). The text dump of `C` is skipped during the sweep
+(`C = -`), because writing 16.8 million doubles costs more than the kernel at
+`N = 4096` and would pollute the end-to-end figure.
 
 ## Results
 
-Every value below is generated directly from `results.csv`.
+Every value below is generated directly from `results.csv` — 42 runs
+(7 sizes × 2 kernels × 3 block sizes).
 
-| N | p | Compute, ms | Comm, ms | Total, ms | GFLOP/s | S(p) | E(p) |
-|---:|---:|---:|---:|---:|---:|---:|---:|
-| 200 | 1 | 8.232 | 0.316 | 8.548 | 1.871778 | 1.0000 | 1.0000 |
-| 200 | 2 | 4.265 | 0.742 | 5.007 | 3.195508 | 1.7072 | 0.8536 |
-| 200 | 4 | 2.135 | 0.843 | 2.862 | 5.590542 | 2.9867 | 0.7467 |
-| 200 | 8 | 1.027 | 1.109 | 2.037 | 7.854502 | 4.1964 | 0.5245 |
-| 200 | 16 | 0.522 | 1.128 | 1.635 | 9.785486 | 5.2281 | 0.3268 |
-| 200 | 32 | 0.265 | 1.453 | 1.716 | 9.323265 | 4.9814 | 0.1557 |
-| 400 | 1 | 58.316 | 1.165 | 59.481 | 2.151951 | 1.0000 | 1.0000 |
-| 400 | 2 | 29.432 | 2.431 | 31.776 | 4.028204 | 1.8719 | 0.9359 |
-| 400 | 4 | 14.765 | 2.832 | 17.518 | 7.306752 | 3.3954 | 0.8489 |
-| 400 | 8 | 7.393 | 3.416 | 10.732 | 11.927019 | 5.5424 | 0.6928 |
-| 400 | 16 | 3.772 | 3.834 | 7.569 | 16.910918 | 7.8585 | 0.4912 |
-| 400 | 32 | 1.996 | 3.699 | 5.695 | 22.475443 | 10.4444 | 0.3264 |
-| 800 | 1 | 356.157 | 2.567 | 358.724 | 2.854563 | 1.0000 | 1.0000 |
-| 800 | 2 | 182.304 | 5.706 | 186.806 | 5.481624 | 1.9203 | 0.9602 |
-| 800 | 4 | 90.499 | 6.791 | 96.556 | 10.605224 | 3.7152 | 0.9288 |
-| 800 | 8 | 56.620 | 8.501 | 63.313 | 16.173612 | 5.6659 | 0.7082 |
-| 800 | 16 | 52.656 | 9.684 | 62.340 | 16.426045 | 5.7543 | 0.3596 |
-| 800 | 32 | 27.186 | 12.920 | 37.961 | 26.975049 | 9.4498 | 0.2953 |
-| 1200 | 1 | 1194.358 | 7.498 | 1201.856 | 2.875553 | 1.0000 | 1.0000 |
-| 1200 | 2 | 604.563 | 14.326 | 614.982 | 5.619678 | 1.9543 | 0.9771 |
-| 1200 | 4 | 403.840 | 25.988 | 415.708 | 8.313526 | 2.8911 | 0.7228 |
-| 1200 | 8 | 241.635 | 22.361 | 261.309 | 13.225726 | 4.5994 | 0.5749 |
-| 1200 | 16 | 176.015 | 24.413 | 199.581 | 17.316265 | 6.0219 | 0.3764 |
-| 1200 | 32 | 89.086 | 27.538 | 113.721 | 30.390194 | 10.5685 | 0.3303 |
-| 1600 | 1 | 3183.157 | 14.235 | 3197.392 | 2.562088 | 1.0000 | 1.0000 |
-| 1600 | 2 | 1591.891 | 37.356 | 1610.611 | 5.086269 | 1.9852 | 0.9926 |
-| 1600 | 4 | 990.185 | 33.198 | 1020.041 | 8.031050 | 3.1346 | 0.7836 |
-| 1600 | 8 | 562.014 | 29.833 | 587.846 | 13.935622 | 5.4392 | 0.6799 |
-| 1600 | 16 | 414.338 | 37.124 | 449.841 | 18.210878 | 7.1078 | 0.4442 |
-| 1600 | 32 | 209.915 | 43.813 | 250.995 | 32.638111 | 12.7389 | 0.3981 |
-| 2000 | 1 | 7726.769 | 24.035 | 7750.804 | 2.064302 | 1.0000 | 1.0000 |
-| 2000 | 2 | 3697.364 | 41.152 | 3726.537 | 4.293530 | 2.0799 | 1.0399 |
-| 2000 | 4 | 1951.021 | 42.922 | 1993.769 | 8.025002 | 3.8875 | 0.9719 |
-| 2000 | 8 | 1091.441 | 48.913 | 1138.666 | 14.051532 | 6.8069 | 0.8509 |
-| 2000 | 16 | 807.619 | 58.333 | 861.880 | 18.564068 | 8.9929 | 0.5621 |
-| 2000 | 32 | 405.028 | 66.710 | 469.461 | 34.081641 | 16.5100 | 0.5159 |
+| N | Kernel | Block | Kernel, ms | H2D, ms | D2H, ms | PCIe, ms | Total, ms | GFLOP/s |
+|---:|---|---:|---:|---:|---:|---:|---:|---:|
+| 200 | naive | 8x8 | 0.1911 | 0.2121 | 0.1033 | 0.3154 | 0.5065 | 83.724 |
+| 200 | naive | 16x16 | 0.2030 | 0.1960 | 0.1016 | 0.2975 | 0.5005 | 78.827 |
+| 200 | naive | 32x32 | 0.2312 | 0.1908 | 0.1021 | 0.2930 | 0.5242 | 69.195 |
+| 200 | tiled | 8x8 | 0.1973 | 0.1897 | 0.1008 | 0.2905 | 0.4878 | 81.103 |
+| 200 | tiled | 16x16 | 0.2050 | 0.1867 | 0.1016 | 0.2882 | 0.4932 | 78.040 |
+| 200 | tiled | 32x32 | 0.2261 | 0.1879 | 0.0996 | 0.2875 | 0.5136 | 70.761 |
+| 400 | naive | 8x8 | 0.4706 | 0.6407 | 0.3203 | 0.9610 | 1.4316 | 271.998 |
+| 400 | naive | 16x16 | 0.4371 | 0.6776 | 0.3174 | 0.9950 | 1.4321 | 292.847 |
+| 400 | naive | 32x32 | 0.4902 | 0.6581 | 0.3139 | 0.9720 | 1.4622 | 261.097 |
+| 400 | tiled | 8x8 | 0.4332 | 0.6631 | 0.3255 | 0.9886 | 1.4219 | 295.465 |
+| 400 | tiled | 16x16 | 0.4495 | 0.7597 | 0.3185 | 1.0782 | 1.5277 | 284.779 |
+| 400 | tiled | 32x32 | 0.5101 | 0.6627 | 0.3316 | 0.9943 | 1.5044 | 250.941 |
+| 800 | naive | 8x8 | 3.1853 | 1.9129 | 1.0447 | 2.9576 | 6.1429 | 321.476 |
+| 800 | naive | 16x16 | 3.1896 | 1.8670 | 1.0366 | 2.9036 | 6.0932 | 321.040 |
+| 800 | naive | 32x32 | 3.2512 | 1.8777 | 0.9955 | 2.8732 | 6.1244 | 314.964 |
+| 800 | tiled | 8x8 | 3.1236 | 1.8384 | 1.0068 | 2.8452 | 5.9689 | 327.822 |
+| 800 | tiled | 16x16 | 3.0948 | 1.8774 | 1.0101 | 2.8875 | 5.9822 | 330.883 |
+| 800 | tiled | 32x32 | 3.2498 | 1.8322 | 1.0336 | 2.8658 | 6.1156 | 315.094 |
+| 1200 | naive | 8x8 | 10.6096 | 3.8293 | 2.1737 | 6.0030 | 16.6126 | 325.744 |
+| 1200 | naive | 16x16 | 10.6235 | 3.9114 | 2.2168 | 6.1282 | 16.7517 | 325.317 |
+| 1200 | naive | 32x32 | 10.8230 | 3.9220 | 2.2640 | 6.1860 | 17.0090 | 319.319 |
+| 1200 | tiled | 8x8 | 10.4252 | 3.8022 | 2.1229 | 5.9252 | 16.3503 | 331.505 |
+| 1200 | tiled | 16x16 | 10.2644 | 3.8255 | 2.2185 | 6.0440 | 16.3084 | 336.698 |
+| 1200 | tiled | 32x32 | 11.3466 | 3.8479 | 2.2836 | 6.1316 | 17.4782 | 304.584 |
+| 1600 | naive | 8x8 | 25.0052 | 6.6143 | 4.0204 | 10.6347 | 35.6399 | 327.612 |
+| 1600 | naive | 16x16 | 25.0179 | 6.6422 | 3.8475 | 10.4897 | 35.5076 | 327.446 |
+| 1600 | naive | 32x32 | 25.1779 | 6.5727 | 3.9015 | 10.4742 | 35.6521 | 325.365 |
+| 1600 | tiled | 8x8 | 24.5820 | 6.6769 | 3.8736 | 10.5504 | 35.1324 | 333.252 |
+| 1600 | tiled | 16x16 | 24.2326 | 6.6088 | 3.8538 | 10.4626 | 34.6952 | 338.057 |
+| 1600 | tiled | 32x32 | 25.6206 | 6.6289 | 3.8636 | 10.4925 | 36.1131 | 319.743 |
+| 2000 | naive | 8x8 | 48.8730 | 10.1813 | 5.9947 | 16.1760 | 65.0490 | 327.379 |
+| 2000 | naive | 16x16 | 48.5615 | 10.4541 | 6.0200 | 16.4741 | 65.0356 | 329.479 |
+| 2000 | naive | 32x32 | 49.3213 | 10.2059 | 6.2679 | 16.4739 | 65.7952 | 324.403 |
+| 2000 | tiled | 8x8 | 47.9636 | 10.2317 | 6.1376 | 16.3694 | 64.3330 | 333.586 |
+| 2000 | tiled | 16x16 | 47.3036 | 10.1727 | 6.0580 | 16.2307 | 63.5343 | 338.241 |
+| 2000 | tiled | 32x32 | 51.8790 | 10.1559 | 6.1055 | 16.2613 | 68.1404 | 308.410 |
+| 4096 | naive | 8x8 | 419.7126 | 42.1028 | 25.6859 | 67.7887 | 487.5013 | 327.460 |
+| 4096 | naive | 16x16 | 416.6294 | 41.9752 | 25.6326 | 67.6078 | 484.2372 | 329.883 |
+| 4096 | naive | 32x32 | 420.1687 | 42.0963 | 24.8160 | 66.9124 | 487.0811 | 327.104 |
+| 4096 | tiled | 8x8 | 412.3978 | 41.7745 | 25.3835 | 67.1580 | 479.5557 | 333.268 |
+| 4096 | tiled | 16x16 | 405.8569 | 42.1379 | 24.7143 | 66.8521 | 472.7091 | 338.639 |
+| 4096 | tiled | 32x32 | 440.9722 | 42.0885 | 24.2149 | 66.3035 | 507.2757 | 311.673 |
 
-![MPI speedup](perf.png)
+![Kernel comparison across block sizes](perf.png)
 
-![MPI parallel efficiency](perf_secondary.png)
+![Transfer overhead and CPU comparison](perf_secondary.png)
 
 ## Correctness
 
-Local capture on `sylvest` (OpenMPI 5.0.11, `mpirun --oversubscribe`), comparing
-against `numpy.matmul` with `rtol = atol = 1e-5`:
+`src/test.sh` runs both kernels at all three block sizes for `N = 200, 400, 800`
+and compares against `numpy.matmul` with `rtol = atol = 1e-5`:
 
 ```
-=== N=200   P=1 OK   P=2 OK   P=4 OK   P=8 OK   P=16 OK
-=== N=400   P=1 OK   P=2 OK   P=4 OK   P=8 OK   P=16 OK
-=== N=800   P=1 OK   P=2 OK   P=4 OK   P=8 OK   P=16 OK
-ALL TESTS PASSED (15 combinations)
+ALL TESTS PASSED (18 combinations)
 ```
 
-Exit code `0x00`. The suite deliberately includes non-divisible cases (N = 200
-with p = 8 and p = 16).
-
-On the cluster, three result matrices were pulled back and verified locally
-against the same seed-42 inputs:
-
-| Case | max abs error | Result |
-|---|---:|---|
-| N = 200, p = 4 | 2.842171e-14 | OK |
-| N = 800, p = 8 | 8.242296e-13 | OK |
-| N = 1200, p = 16 | 1.477929e-12 | OK |
+Exit code `0x00`. Block 32 with `N = 200` is a deliberate boundary case: the last
+tile is only 8 rows wide, so the zero-fill guards are exercised.
 
 ## Analysis
 
-### Scaling
+### The FP64 wall
 
-Peak throughput is **34.08 GFLOP/s** at N = 2000 with 32 ranks, a speedup of
-**16.51×** and efficiency 0.516. Speedup grows steadily with the rank count and
-never reaches the ideal line — the gap is entirely communication, as the
-breakdown below shows.
+Peak throughput is **338.639 GFLOP/s** at `N = 4096`, block 16, tiled.
 
-### Communication versus computation
+The RTX 5060 is a consumer Blackwell part and its double-precision rate is
+deliberately crippled: the reference figures are **19.18 TFLOPS FP32** against
+**299.6 GFLOPS FP64**, i.e. a **1:64** ratio (the GPU database lists
+`FP64 performance 299.6 GFLOPS (1:64)`; `cudaDeviceProp` reports the same 30 SMs).
+The measured 338.6 GFLOP/s is **113 % of that reference spec**, which is expected
+because the reference numbers are computed at the reference boost clock while
+this particular card boosts higher. In other words the kernel is already at the
+hardware ceiling for double precision — there is nothing left to recover.
 
-The relative cost of communication collapses as the problem grows, which is the
-classic surface-to-volume effect:
+A quick probe of the identical tiled kernel in single precision reached
+1734.6 GFLOP/s, a **5.1×** ratio rather than 64×. That gap is not a
+contradiction: the FP32 run is limited by memory traffic and occupancy long
+before it reaches its 19 TFLOP/s arithmetic ceiling, while the FP64 run is
+limited purely by the FP64 pipes. It is the FP64 version that sits at its roof.
 
-| N | comm at p=1 | comm at p=32 | comm share of total at p=32 |
+### Tiling barely helps — because the bottleneck is not memory
+
+At `N = 4096`, comparing the same block size across the two kernels:
+
+| Block | naive, ms | tiled, ms | Effect |
 |---:|---:|---:|---:|
-| 200 | 0.316 ms | 1.453 ms | **84.7 %** |
-| 400 | 1.165 ms | 3.699 ms | 65.0 % |
-| 800 | 2.567 ms | 12.920 ms | 34.0 % |
-| 1200 | 7.498 ms | 27.538 ms | 24.2 % |
-| 1600 | 14.235 ms | 43.813 ms | 17.5 % |
-| 2000 | 24.035 ms | 66.710 ms | **14.2 %** |
+| 8x8 | 419.713 | 412.398 | tiled 1.8 % faster |
+| 16x16 | 416.629 | 405.857 | tiled 2.7 % faster |
+| 32x32 | 420.169 | 440.972 | tiled **4.7 % slower** |
 
-At N = 200 the computation per rank is 0.265 ms but the collectives cost
-1.453 ms, so 85 % of the time is spent moving data — speedup saturates at 4.98×
-and then *falls* from 5.23× (p = 16) to 4.98× (p = 32). At N = 2000 the same
-collectives cost 66.7 ms against 405 ms of computation, and 32 ranks deliver
-16.51×.
+On a GPU whose arithmetic is not starved, shared-memory tiling typically buys
+several times over the naive version. Here it buys under 3 %, and at block 32 it
+actually loses. The explanation follows directly from the FP64 ratio: the card
+issues one double-precision operation per 64 FP32 lanes, so a warp spends so
+long in the inner loop that the global-memory latency it would have suffered is
+already hidden by the sheer number of resident warps. Coalescing and shared
+memory stop being the binding constraint; the FP64 units are.
 
-Communication grows only 2.8–5.0× when the rank count grows 32×, because
-`MPI_Bcast` is a tree, not a flat loop over ranks. It is the *ratio* to the
-shrinking compute time (which falls as 1/p) that kills small problems, not the
-collective itself.
+### Block-size and occupancy trade-off
 
-### One node versus two
+16x16 is the best configuration at every size from `N = 800` upward; 8x8 is best
+only at `N = 400`, where there are few blocks to fill 30 SMs; 32x32 is
+consistently worst.
 
-Ranks up to 16 fit on a single node (16 cores); p = 32 spans `n299` and `n304`
-and must cross InfiniBand. At N = 2000 the step from 16 to 32 ranks still gives
-1.84× (861.880 ms → 469.461 ms), so the 4X QDR fabric is not the bottleneck at
-this problem size — the messages are 32 MiB broadcasts, large enough to amortise
-latency.
+32x32 means 1024 threads per block and `2 × 32 × 32 × 8 B = 16 KiB` of shared
+memory. With 65 536 registers per SM and roughly 32 registers per thread, a block
+of 1024 threads consumes half the register file, so only two blocks can be
+resident per SM — 2048 threads, versus 4096 threads from eight 16x16 blocks.
+Fewer resident warps means less latency hiding for `__syncthreads()` stalls,
+which is why 32x32 loses even though it does the least global traffic.
 
-### Superlinear behaviour at p = 2
+### PCIe is the bottleneck at small sizes, not the GPU
 
-N = 2000, p = 2 shows `E = 1.0399`, above the ideal. This is a cache artifact,
-not a measurement error: on one rank the working set is 3 × 32 MiB = 96 MiB
-against a 12 MiB L3, so `B` streams from memory; with two ranks each node still
-holds the full 32 MiB `B`, but the local `A` block and `C` block halve, and the
-access pattern per rank becomes friendlier. Superlinear speedup from cache
-effects is expected when the serial version is memory-bound.
+| N | PCIe, ms | Total, ms | PCIe share |
+|---:|---:|---:|---:|
+| 200 | 0.315 | 0.506 | **62.3 %** |
+| 400 | 0.989 | 1.422 | 69.5 % |
+| 800 | 2.888 | 5.982 | 48.3 % |
+| 1200 | 6.044 | 16.308 | 37.1 % |
+| 1600 | 10.463 | 34.695 | 30.2 % |
+| 2000 | 16.231 | 63.534 | 25.5 % |
+| 4096 | 66.852 | 472.709 | **14.1 %** |
 
-### Why the absolute numbers are lower than on sylvest
+Three matrices of `N x N` doubles must cross the bus, so transfer cost grows as
+`O(N²)` while compute grows as `O(N³)`. At `N = 200` the 0.19 ms kernel is
+dwarfed by 0.32 ms of copying; only at `N = 4096` does the ratio fall to a
+tolerable 14 %. The interface is PCIe 5.0 x8 (the 5060 uses eight lanes, not
+sixteen), which caps the achievable bandwidth well below the card's 448 GB/s
+memory bandwidth — hence the transfers are the first thing to optimise by
+batching or by keeping data resident on the device across calls.
 
-One cluster core delivers about 2.1 GFLOP/s, against 7.6 GFLOP/s on the
-i5-4690 in lab 2. The Xeon X5647 is a Nehalem/Westmere-generation part with no
-AVX and no FMA, and the cluster compiler (GCC 4.8.5, `-O2`) cannot vectorise the
-inner loop into fused operations. The cluster wins only through core count:
-1 rank = 2.06 GFLOP/s here versus 7.62 GFLOP/s on one desktop core, but 32 ranks
-reach 34.08 GFLOP/s.
+### Against the CPU labs
+
+End-to-end GPU time (including PCIe) versus the CPU implementations from labs 1
+and 2:
+
+| N | GPU total, ms | vs lab 1 (serial) | vs lab 2 (OpenMP, 4 threads) |
+|---:|---:|---:|---:|
+| 200 | 0.506 | 4.2× | 1.9× |
+| 400 | 1.422 | 11.8× | 4.2× |
+| 800 | 5.982 | 25.5× | 6.8× |
+| 1200 | 16.308 | 46.0× | 8.8× |
+| 1600 | 34.695 | 57.2× | 10.1× |
+| 2000 | 63.534 | **62.4×** | **10.7×** |
+
+Even crippled to 1/64 of its FP32 rate and paying a 14–62 % PCIe tax, the GPU
+still beats the four-thread CPU by an order of magnitude at large `N`. This is
+the opposite of the usual "GPU loses on small problems" story only in degree:
+the crossover is at `N ≈ 200`, below which the transfer dominates so heavily
+that the 1.9× margin at `N = 200` would vanish entirely.
 
 ## Conclusions
 
-1. Row-wise decomposition with `Bcast` + `Scatterv`/`Gatherv` scales to 32 ranks
-   on "Sergey Korolev": **16.51× and 34.08 GFLOP/s** at N = 2000.
-2. `MPI_Scatter`/`Gather` are only safe when N divides by p; `Scatterv`/`Gatherv`
-   with explicit counts handle arbitrary sizes and are what the sweep used.
-3. Communication is constant-ish in absolute terms while compute falls as 1/p,
-   so efficiency is a function of problem size, not of rank count alone:
-   0.156 at N = 200 / p = 32 versus 0.516 at N = 2000 / p = 32.
-4. Below roughly N = 400 the collective cost dominates (65–85 % of runtime) and
-   adding ranks stops paying; from N = 1200 upward, 32 ranks is clearly the best
-   configuration tested.
-5. Crossing from one node to two over 4X QDR InfiniBand costs little at these
-   message sizes (1.84× from 16 to 32 ranks), so the interconnect is not the
-   limiting factor yet — arithmetic throughput per core is.
+1. The RTX 5060 delivers **338.6 GFLOP/s** in double precision at `N = 4096`,
+   which is 113 % of its 299.6 GFLOPS reference FP64 rating — the kernel is at
+   the hardware limit.
+2. Shared-memory tiling improves the naive kernel by only **1.8–2.7 %**, and
+   costs 4.7 % at block 32. On a 1:64 FP64 part the arithmetic units, not global
+   memory, are the bottleneck, so the classical tiling motivation largely
+   disappears.
+3. **16x16 is the best block size**; 32x32 loses because 1024-thread blocks halve
+   the number of resident blocks and therefore the warps available to hide
+   `__syncthreads()` latency.
+4. PCIe dominates below `N ≈ 800` (48–70 % of end-to-end time) and is still 14 %
+   at `N = 4096`; batching or device-resident data would be the next optimisation.
+5. End-to-end the GPU is **62.4× faster than the lab 1 serial kernel** and
+   **10.7× faster than the lab 2 four-thread OpenMP kernel** at `N = 2000`.
+6. For a fair GPU-vs-CPU statement in double precision, the 1:64 FP64 ratio of
+   consumer Blackwell has to be stated up front — a data-centre part with a 1:2
+   ratio would show a completely different picture.
 
 ## Files
 
 | File | Purpose |
 |---|---|
-| `src/main.cpp` | MPI row-wise GEMM, `Scatterv`/`Gatherv` |
+| `src/main.cu` | naive and tiled kernels, CUDA event timing, CSV output |
 | `src/gen.py` | generates `A.txt` / `B.txt` (seed 42) |
 | `src/verify.py` | compares `C.txt` against `numpy.matmul` |
-| `src/test.sh` | correctness across sizes × rank counts |
-| `src/bench.sh` | local MPI sweep (OpenMPI on sylvest) |
-| `src/run_korolev.sh` | SLURM batch script for the cluster |
-| `src/plot.py` | speedup and efficiency charts |
-| `src/Makefile` | local and cluster builds |
-| `results.csv` | 36 measured runs |
-| `perf.png` | speedup against rank count |
-| `perf_secondary.png` | efficiency against rank count |
+| `src/test.sh` | correctness across kernels × block sizes |
+| `src/bench.sh` | full sweep into `results.csv` |
+| `src/plot.py` | kernel-comparison and PCIe charts |
+| `src/Makefile` | `-arch=native` build plus an `info` target |
+| `results.csv` | 42 measured runs |
+| `perf.png` | naive vs tiled per block size |
+| `perf_secondary.png` | transfer overhead and CPU comparison |

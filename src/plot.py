@@ -1,8 +1,9 @@
-"""Plot the lab 3 measurement results.
+"""Plot the lab 4 measurement results.
 
-Reads lab03_results.csv from the repository root and writes two charts there:
-  lab03_mpi_speedup.png     speedup S(p) against rank count, with the ideal
-  lab03_mpi_efficiency.png  parallel efficiency E(p) against rank count
+Reads lab04_results.csv, lab01_results.csv and lab02_results.csv from the
+repository root and writes two charts there:
+  lab04_cuda_kernels.png  naive vs shared-memory tiled, per block size
+  lab04_cuda_pcie.png     kernel time vs PCIe transfer, and speedup vs the CPU labs
 """
 
 import csv
@@ -16,64 +17,112 @@ matplotlib.use("Agg")  # headless server, no display
 import matplotlib.pyplot as plt
 
 REPO = Path(__file__).resolve().parent.parent
-CSV_PATH = REPO / "lab03_results.csv"
-SPEEDUP_PNG = REPO / "lab03_mpi_speedup.png"
-EFFICIENCY_PNG = REPO / "lab03_mpi_efficiency.png"
+CSV_PATH = REPO / "lab04_results.csv"
+LAB01_CSV = REPO / "lab01_results.csv"
+LAB02_CSV = REPO / "lab02_results.csv"
+KERNELS_PNG = REPO / "lab04_cuda_kernels.png"
+PCIE_PNG = REPO / "lab04_cuda_pcie.png"
 
 
-def load(path: Path):
-    """Return {n: [(ranks, speedup, efficiency), ...]} sorted by rank count."""
-    by_size = defaultdict(list)
+def load_lab04(path: Path):
+    """{block: {kernel: [(n, kernel_ms, gflops), ...]}}"""
+    data = defaultdict(lambda: defaultdict(list))
     with open(path, newline="") as f:
         for row in csv.DictReader(f):
-            by_size[int(row["n"])].append(
-                (int(row["ranks"]), float(row["speedup"]), float(row["efficiency"]))
+            data[int(row["block"])][row["kernel"]].append(
+                (int(row["n"]), float(row["kernel_ms"]), float(row["gflops"]))
             )
-    for n in by_size:
-        by_size[n].sort()
-    return dict(sorted(by_size.items()))
+    for b in data:
+        for k in data[b]:
+            data[b][k].sort()
+    return {b: dict(v) for b, v in data.items()}
 
 
 def main() -> None:
-    data = load(CSV_PATH)
-    ranks = sorted({r for rows in data.values() for r, _, _ in rows})
+    data = load_lab04(CSV_PATH)
+    blocks = sorted(data)
 
-    fig, ax = plt.subplots(figsize=(8, 5.6))
-    ax.plot(ranks, ranks, "k--", linewidth=1.2, label="ideal S(p) = p")
-    for n, rows in data.items():
-        ax.plot([r for r, _, _ in rows], [s for _, s, _ in rows],
-                "o-", linewidth=1.7, markersize=5, label=f"N = {n}")
-    ax.set_xlabel("MPI ranks p")
-    ax.set_ylabel("Speedup S(p)")
-    ax.set_title('MPI speedup on "Sergey Korolev"')
-    ax.set_xscale("log", base=2)
-    ax.set_xticks(ranks)
-    ax.set_xticklabels([str(r) for r in ranks])
-    ax.set_xlim(ranks[0] * 0.85, ranks[-1] * 1.15)
-    ax.grid(True, which="both", alpha=0.3)
-    ax.legend(fontsize=8, ncol=2)
+    # ---------- kernel comparison ----------
+    fig, axes = plt.subplots(1, len(blocks), figsize=(15, 4.8), sharey=True)
+    for ax, b in zip(axes, blocks):
+        for kernel, style in (("naive", "o--"), ("tiled", "s-")):
+            rows = data[b].get(kernel, [])
+            if not rows:
+                continue
+            ax.plot([r[0] for r in rows], [r[2] for r in rows], style,
+                    linewidth=1.7, markersize=5, label=kernel)
+        ax.set_title(f"block {b}x{b}")
+        ax.set_xlabel("Matrix size N")
+        ax.set_xscale("log", base=2)
+        ax.grid(True, which="both", alpha=0.3)
+        ax.legend(fontsize=9)
+    axes[0].set_ylabel("Throughput, GFLOP/s")
+    fig.suptitle("CUDA double-precision GEMM on RTX 5060 (sm_120): kernel comparison")
     fig.tight_layout()
-    fig.savefig(SPEEDUP_PNG, dpi=150)
-    print(f"saved {SPEEDUP_PNG.relative_to(REPO)}")
+    fig.savefig(KERNELS_PNG, dpi=150)
+    print(f"saved {KERNELS_PNG.relative_to(REPO)}")
 
-    fig, ax = plt.subplots(figsize=(8, 5.6))
-    ax.axhline(1.0, color="k", linestyle="--", linewidth=1.2, label="ideal E(p) = 1")
-    for n, rows in data.items():
-        ax.plot([r for r, _, _ in rows], [e for _, _, e in rows],
-                "s-", linewidth=1.7, markersize=5, label=f"N = {n}")
-    ax.set_xlabel("MPI ranks p")
-    ax.set_ylabel("Efficiency E(p) = S(p)/p")
-    ax.set_title('MPI parallel efficiency on "Sergey Korolev"')
-    ax.set_xscale("log", base=2)
-    ax.set_xticks(ranks)
-    ax.set_xticklabels([str(r) for r in ranks])
-    ax.set_xlim(ranks[0] * 0.85, ranks[-1] * 1.15)
-    ax.set_ylim(0, 1.15)
-    ax.grid(True, which="both", alpha=0.3)
-    ax.legend(fontsize=8, ncol=2)
+    # ---------- PCIe share and speedup vs CPU ----------
+    best = {}
+    for b in blocks:
+        for kernel, rows in data[b].items():
+            for n, _, g in rows:
+                if n not in best or g > best[n][0]:
+                    best[n] = (g, b, kernel)
+
+    totals = {}
+    with open(CSV_PATH, newline="") as f:
+        for row in csv.DictReader(f):
+            n = int(row["n"])
+            if (int(row["block"]), row["kernel"]) == (best[n][1], best[n][2]):
+                totals[n] = (float(row["kernel_ms"]), float(row["transfer_ms"]),
+                             float(row["total_ms"]))
+
+    lab01 = {}
+    with open(LAB01_CSV, newline="") as f:
+        for row in csv.DictReader(f):
+            lab01[int(row["n"])] = float(row["time_ms"])
+
+    lab02 = {}
+    with open(LAB02_CSV, newline="") as f:
+        for row in csv.DictReader(f):
+            n = int(row["n"])
+            t = float(row["time_ms"])
+            if n not in lab02 or t < lab02[n]:
+                lab02[n] = t
+
+    sizes = sorted(totals)
+    fig, (ax1, ax2) = plt.subplots(1, 2, figsize=(14, 5.2))
+
+    kernel_ms = [totals[n][0] for n in sizes]
+    transfer_ms = [totals[n][1] for n in sizes]
+    ax1.bar([str(n) for n in sizes], kernel_ms, label="kernel (compute)", color="#1f77b4")
+    ax1.bar([str(n) for n in sizes], transfer_ms, bottom=kernel_ms,
+            label="PCIe H2D + D2H", color="#ff7f0e")
+    ax1.set_xlabel("Matrix size N")
+    ax1.set_ylabel("Time, ms")
+    ax1.set_title("Best kernel: compute vs PCIe transfer")
+    ax1.legend(fontsize=9)
+    ax1.grid(True, axis="y", alpha=0.3)
+
+    common = [n for n in sizes if n in lab01 and n in lab02]
+    ax2.plot([str(n) for n in common],
+             [lab01[n] / totals[n][2] for n in common], "o-",
+             linewidth=1.8, markersize=6, label="GPU vs lab 1 (serial CPU)")
+    ax2.plot([str(n) for n in common],
+             [lab02[n] / totals[n][2] for n in common], "s-",
+             linewidth=1.8, markersize=6, label="GPU vs lab 2 (OpenMP, 4 threads)")
+    ax2.axhline(1.0, color="k", linestyle="--", linewidth=1.1)
+    ax2.set_xlabel("Matrix size N")
+    ax2.set_ylabel("Speedup of the GPU (end-to-end) over CPU")
+    ax2.set_title("GPU end-to-end speedup against the CPU labs")
+    ax2.grid(True, which="both", alpha=0.3)
+    ax2.legend(fontsize=9)
+
+    fig.suptitle("RTX 5060: transfer overhead and comparison with CPU implementations")
     fig.tight_layout()
-    fig.savefig(EFFICIENCY_PNG, dpi=150)
-    print(f"saved {EFFICIENCY_PNG.relative_to(REPO)}")
+    fig.savefig(PCIE_PNG, dpi=150)
+    print(f"saved {PCIE_PNG.relative_to(REPO)}")
 
 
 if __name__ == "__main__":
