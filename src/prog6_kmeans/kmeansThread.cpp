@@ -3,6 +3,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <thread>
+#include <vector>
 
 #include "CycleTimer.h"
 
@@ -63,29 +64,64 @@ double dist(double *x, double *y, int nDim) {
 
 /**
  * Assigns each data point to its "closest" cluster centroid.
+ *
+ * This is the only function parallelised in this submission (CS149 rule: at
+ * most one function may be parallelised). Work is split by data point rather
+ * than by centroid: every data point needs all K distances, so a split over
+ * points gives each thread a fully independent, equal-sized slice and lets it
+ * write its own range of clusterAssignments without any synchronisation.
+ *
+ * The candidate centroids are still examined in ascending k for every point and
+ * the comparison stays strict (`<`), so ties resolve to the same centroid as in
+ * the serial version and convergence is bit-for-bit unchanged.
  */
 void computeAssignments(WorkerArgs *const args) {
-  double *minDist = new double[args->M];
-  
-  // Initialize arrays
-  for (int m =0; m < args->M; m++) {
-    minDist[m] = 1e30;
-    args->clusterAssignments[m] = -1;
-  }
+  const int requestThreads =
+      static_cast<int>(std::thread::hardware_concurrency());
 
-  // Assign datapoints to closest centroids
-  for (int k = args->start; k < args->end; k++) {
-    for (int m = 0; m < args->M; m++) {
-      double d = dist(&args->data[m * args->N],
-                      &args->clusterCentroids[k * args->N], args->N);
-      if (d < minDist[m]) {
-        minDist[m] = d;
-        args->clusterAssignments[m] = k;
+  auto assignRange = [args](int mBegin, int mEnd) {
+    std::vector<double> minDist(mEnd - mBegin);
+
+    for (int m = mBegin; m < mEnd; m++) {
+      minDist[m - mBegin] = 1e30;
+      args->clusterAssignments[m] = -1;
+    }
+
+    for (int m = mBegin; m < mEnd; m++) {
+      double *point = &args->data[m * args->N];
+      const int local = m - mBegin;
+
+      for (int k = 0; k < args->K; k++) {
+        double d = dist(point, &args->clusterCentroids[k * args->N], args->N);
+        if (d < minDist[local]) {
+          minDist[local] = d;
+          args->clusterAssignments[m] = k;
+        }
       }
     }
+  };
+
+  if (requestThreads <= 1 || args->M < requestThreads) {
+    assignRange(0, args->M);
+    return;
   }
 
-  delete[] minDist;
+  const int chunk = (args->M + requestThreads - 1) / requestThreads;
+
+  std::vector<std::thread> workers;
+  workers.reserve(requestThreads);
+
+  for (int t = 0; t < requestThreads; t++) {
+    const int begin = t * chunk;
+    if (begin >= args->M)
+      break;
+    const int end = std::min(args->M, begin + chunk);
+    workers.emplace_back(assignRange, begin, end);
+  }
+
+  for (std::thread &w : workers) {
+    w.join();
+  }
 }
 
 /**
@@ -153,11 +189,11 @@ void computeCost(WorkerArgs *const args) {
 
 /**
  * Computes the K-Means algorithm, using std::thread to parallelize the work.
- *
+ * 
  * @param data Pointer to an array of length M*N representing the M different N 
  *     dimensional data points clustered. The data is layed out in a "data point
- *     major" format, so that data[i*N] is the start of the i'th data point in 
- *     the array. The N values of the i'th datapoint are the N values in the 
+ *     major" format, so that data[i*N] is the start of the i'th data point in
+ *     the array. The N values of the i'th datapoint are the N values in the
  *     range data[i*N] to data[(i+1) * N].
  * @param clusterCentroids Pointer to an array of length K*N representing the K 
  *     different N dimensional cluster centroids. The data is laid out in
