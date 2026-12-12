@@ -1,3 +1,4 @@
+#include <cstdlib>  // exit()
 #include <stdio.h>
 #include <thread>
 
@@ -22,20 +23,36 @@ extern void mandelbrotSerial(
     int maxIterations,
     int output[]);
 
+// mandelbrotThread() enforces a maximum of 32 worker threads.
+static constexpr int kMaxThreads = 32;
+
+// Wall-clock time each worker spent inside workerThreadStart, so the report can
+// show the per-thread load balance rather than only the aggregate.
+static double gThreadSeconds[kMaxThreads];
 
 //
 // workerThreadStart --
 //
 // Thread entrypoint.
+//
+// Rows are assigned in an interleaved (strided) pattern: worker t computes rows
+// t, t + numThreads, t + 2*numThreads, ... This is lock-free and static - no
+// atomics, no mutexes, no dynamic work queue - yet it balances the work far
+// better than contiguous blocks, because expensive rows are scattered evenly
+// across all workers instead of clustering in one contiguous band.
+//
 void workerThreadStart(WorkerArgs * const args) {
 
-    // TODO FOR CS149 STUDENTS: Implement the body of the worker
-    // thread here. Each thread should make a call to mandelbrotSerial()
-    // to compute a part of the output image.  For example, in a
-    // program that uses two threads, thread 0 could compute the top
-    // half of the image and thread 1 could compute the bottom half.
+    const double t0 = CycleTimer::currentSeconds();
 
-    printf("Hello world from thread %d\n", args->threadId);
+    for (int row = args->threadId; row < (int)args->height;
+         row += args->numThreads) {
+        mandelbrotSerial(args->x0, args->y0, args->x1, args->y1,
+                         args->width, args->height,
+                         row, 1, args->maxIterations, args->output);
+    }
+
+    gThreadSeconds[args->threadId] = CycleTimer::currentSeconds() - t0;
 }
 
 //
@@ -62,10 +79,6 @@ void mandelbrotThread(
     WorkerArgs args[MAX_THREADS];
 
     for (int i=0; i<numThreads; i++) {
-      
-        // TODO FOR CS149 STUDENTS: You may or may not wish to modify
-        // the per-thread arguments here.  The code below copies the
-        // same arguments for each thread
         args[i].x0 = x0;
         args[i].y0 = y0;
         args[i].x1 = x1;
@@ -75,8 +88,8 @@ void mandelbrotThread(
         args[i].maxIterations = maxIterations;
         args[i].numThreads = numThreads;
         args[i].output = output;
-      
         args[i].threadId = i;
+        gThreadSeconds[i] = 0.0;
     }
 
     // Spawn the worker threads.  Note that only numThreads-1 std::threads
@@ -85,12 +98,17 @@ void mandelbrotThread(
     for (int i=1; i<numThreads; i++) {
         workers[i] = std::thread(workerThreadStart, &args[i]);
     }
-    
+
     workerThreadStart(&args[0]);
 
     // join worker threads
     for (int i=1; i<numThreads; i++) {
         workers[i].join();
     }
-}
 
+    // Per-thread completion times: equal bars mean the static interleaving
+    // balanced the work, one long bar means a straggler.
+    for (int i = 0; i < numThreads; i++) {
+        printf("[worker %2d] %8.3f ms\n", i, gThreadSeconds[i] * 1000.0);
+    }
+}
