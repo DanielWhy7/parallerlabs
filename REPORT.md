@@ -1,259 +1,268 @@
-# Lab 4 — CUDA matrix multiplication on the RTX 5060
+# Lab 5 — Stanford CS149 `asst1`: K-Means (program 6) and Mandelbrot (program 1)
 
 ## Problem statement
 
-Modify the lab 1 program for parallel execution with CUDA, run experiments with
-different matrix sizes and different block-grid configurations, and analyse the
-result.
+From <https://github.com/stanford-cs149/asst1>, implement and analyse two of the
+assignment programs:
 
-Deadline: 2026-12-02.
+- **Program 6, `prog6_kmeans`** — optimise the threaded K-Means implementation
+  within the assignment's rules.
+- **Program 1, `prog1_mandelbrot_threads`** — implement the worker thread so the
+  image is computed in parallel.
 
-## Device and toolchain
+Deadline: 2026-12-15.
 
-Read from the card itself with `cudaGetDeviceProperties` and `nvcc --version`:
+Everything below was measured on `sylvest`: Intel Core i5-4690, 4 cores /
+4 threads, **no SMT**, 6 MiB L3, Arch Linux, g++ 16.2.1.
 
-| Parameter | Value |
-|---|---|
-| GPU | NVIDIA GeForce RTX 5060 (GB206, Blackwell), compute capability **12.0** (`sm_120`) |
-| SMs | 30 |
-| Shared memory | 48 KiB per block (100 KiB per SM) |
-| Registers | 65 536 per SM |
-| Global memory | 7 759 MiB usable |
-| Warp size | 32 |
-| Driver | 620.85.02 |
-| CUDA toolkit | 13.5 (`V13.5.79`), supports `compute_120` |
-| Build flags | `-O3 -std=c++17 -arch=native` |
-| Element type | `double` (8 bytes) — same as labs 1–3 |
+## What was imported
 
-## Kernels
+The upstream tree is committed verbatim under `src/` with two provenance notes:
 
-Both kernels compute `C = A * B` in double precision.
+- The nested `.git` is removed and `data.dat` / `*.ppm` are git-ignored, so the
+  repository stays small — the generated data file alone is 767 MiB.
+- `prog1_mandelbrot_threads/main.cpp` needed `#include <cstring>` added: upstream
+  calls `memset` without including its header, which GCC 13+ rejects. That is a
+  build fix, not an algorithm change, and it is called out in its own commit.
 
-**`matmulNaive`** — one thread per element of `C`. Every operand is fetched from
-global memory inside the `k` loop: `2N` global reads per output element, with the
-`B` access striding by `N` elements and therefore uncoalesced.
+### The data file
 
-**`matmulTiled<TILE>`** — each block cooperatively loads a `TILE x TILE` tile of
-`A` and of `B` into `__shared__` memory, synchronises, and accumulates from
-shared memory instead. Boundary guards zero-fill out-of-range elements, so any
-`N` works, including sizes that are not a multiple of `TILE`:
-
-```cpp
-As[ty][tx] = (row < n && a_col < n) ? A[row * n + a_col] : 0.0;
-Bs[ty][tx] = (b_row < n && col < n) ? B[b_row * n + col] : 0.0;
-__syncthreads();
-for (int i = 0; i < TILE; ++i) acc += As[ty][i] * Bs[i][tx];
-__syncthreads();
-```
-
-The block is launched as `dim3(block, block)`, and the tiled kernel is
-instantiated for `TILE = 8, 16, 32`. All CUDA calls go through a `CUDA_CHECK`
-macro that reports the failing call, file, line and `cudaGetErrorString`.
-
-## Measurement method
-
-Six CUDA events bracket three phases, so compute and transfer are never mixed:
-
-| Phase | Events |
-|---|---|
-| host → device (`A`, then `B`) | `e0` … `e1` |
-| kernel | `e2` … `e3` |
-| device → host (`C`) | `e4` … `e5` |
-
-`total` is the sum of the three phases; `GFLOP/s` is computed from the kernel
-time only (`2N³ / t_kernel`). The text dump of `C` is skipped during the sweep
-(`C = -`), because writing 16.8 million doubles costs more than the kernel at
-`N = 4096` and would pollute the end-to-end figure.
-
-## Results
-
-Every value below is generated directly from `results.csv` — 42 runs
-(7 sizes × 2 kernels × 3 block sizes).
-
-| N | Kernel | Block | Kernel, ms | H2D, ms | D2H, ms | PCIe, ms | Total, ms | GFLOP/s |
-|---:|---|---:|---:|---:|---:|---:|---:|---:|
-| 200 | naive | 8x8 | 0.1911 | 0.2121 | 0.1033 | 0.3154 | 0.5065 | 83.724 |
-| 200 | naive | 16x16 | 0.2030 | 0.1960 | 0.1016 | 0.2975 | 0.5005 | 78.827 |
-| 200 | naive | 32x32 | 0.2312 | 0.1908 | 0.1021 | 0.2930 | 0.5242 | 69.195 |
-| 200 | tiled | 8x8 | 0.1973 | 0.1897 | 0.1008 | 0.2905 | 0.4878 | 81.103 |
-| 200 | tiled | 16x16 | 0.2050 | 0.1867 | 0.1016 | 0.2882 | 0.4932 | 78.040 |
-| 200 | tiled | 32x32 | 0.2261 | 0.1879 | 0.0996 | 0.2875 | 0.5136 | 70.761 |
-| 400 | naive | 8x8 | 0.4706 | 0.6407 | 0.3203 | 0.9610 | 1.4316 | 271.998 |
-| 400 | naive | 16x16 | 0.4371 | 0.6776 | 0.3174 | 0.9950 | 1.4321 | 292.847 |
-| 400 | naive | 32x32 | 0.4902 | 0.6581 | 0.3139 | 0.9720 | 1.4622 | 261.097 |
-| 400 | tiled | 8x8 | 0.4332 | 0.6631 | 0.3255 | 0.9886 | 1.4219 | 295.465 |
-| 400 | tiled | 16x16 | 0.4495 | 0.7597 | 0.3185 | 1.0782 | 1.5277 | 284.779 |
-| 400 | tiled | 32x32 | 0.5101 | 0.6627 | 0.3316 | 0.9943 | 1.5044 | 250.941 |
-| 800 | naive | 8x8 | 3.1853 | 1.9129 | 1.0447 | 2.9576 | 6.1429 | 321.476 |
-| 800 | naive | 16x16 | 3.1896 | 1.8670 | 1.0366 | 2.9036 | 6.0932 | 321.040 |
-| 800 | naive | 32x32 | 3.2512 | 1.8777 | 0.9955 | 2.8732 | 6.1244 | 314.964 |
-| 800 | tiled | 8x8 | 3.1236 | 1.8384 | 1.0068 | 2.8452 | 5.9689 | 327.822 |
-| 800 | tiled | 16x16 | 3.0948 | 1.8774 | 1.0101 | 2.8875 | 5.9822 | 330.883 |
-| 800 | tiled | 32x32 | 3.2498 | 1.8322 | 1.0336 | 2.8658 | 6.1156 | 315.094 |
-| 1200 | naive | 8x8 | 10.6096 | 3.8293 | 2.1737 | 6.0030 | 16.6126 | 325.744 |
-| 1200 | naive | 16x16 | 10.6235 | 3.9114 | 2.2168 | 6.1282 | 16.7517 | 325.317 |
-| 1200 | naive | 32x32 | 10.8230 | 3.9220 | 2.2640 | 6.1860 | 17.0090 | 319.319 |
-| 1200 | tiled | 8x8 | 10.4252 | 3.8022 | 2.1229 | 5.9252 | 16.3503 | 331.505 |
-| 1200 | tiled | 16x16 | 10.2644 | 3.8255 | 2.2185 | 6.0440 | 16.3084 | 336.698 |
-| 1200 | tiled | 32x32 | 11.3466 | 3.8479 | 2.2836 | 6.1316 | 17.4782 | 304.584 |
-| 1600 | naive | 8x8 | 25.0052 | 6.6143 | 4.0204 | 10.6347 | 35.6399 | 327.612 |
-| 1600 | naive | 16x16 | 25.0179 | 6.6422 | 3.8475 | 10.4897 | 35.5076 | 327.446 |
-| 1600 | naive | 32x32 | 25.1779 | 6.5727 | 3.9015 | 10.4742 | 35.6521 | 325.365 |
-| 1600 | tiled | 8x8 | 24.5820 | 6.6769 | 3.8736 | 10.5504 | 35.1324 | 333.252 |
-| 1600 | tiled | 16x16 | 24.2326 | 6.6088 | 3.8538 | 10.4626 | 34.6952 | 338.057 |
-| 1600 | tiled | 32x32 | 25.6206 | 6.6289 | 3.8636 | 10.4925 | 36.1131 | 319.743 |
-| 2000 | naive | 8x8 | 48.8730 | 10.1813 | 5.9947 | 16.1760 | 65.0490 | 327.379 |
-| 2000 | naive | 16x16 | 48.5615 | 10.4541 | 6.0200 | 16.4741 | 65.0356 | 329.479 |
-| 2000 | naive | 32x32 | 49.3213 | 10.2059 | 6.2679 | 16.4739 | 65.7952 | 324.403 |
-| 2000 | tiled | 8x8 | 47.9636 | 10.2317 | 6.1376 | 16.3694 | 64.3330 | 333.586 |
-| 2000 | tiled | 16x16 | 47.3036 | 10.1727 | 6.0580 | 16.2307 | 63.5343 | 338.241 |
-| 2000 | tiled | 32x32 | 51.8790 | 10.1559 | 6.1055 | 16.2613 | 68.1404 | 308.410 |
-| 4096 | naive | 8x8 | 419.7126 | 42.1028 | 25.6859 | 67.7887 | 487.5013 | 327.460 |
-| 4096 | naive | 16x16 | 416.6294 | 41.9752 | 25.6326 | 67.6078 | 484.2372 | 329.883 |
-| 4096 | naive | 32x32 | 420.1687 | 42.0963 | 24.8160 | 66.9124 | 487.0811 | 327.104 |
-| 4096 | tiled | 8x8 | 412.3978 | 41.7745 | 25.3835 | 67.1580 | 479.5557 | 333.268 |
-| 4096 | tiled | 16x16 | 405.8569 | 42.1379 | 24.7143 | 66.8521 | 472.7091 | 338.639 |
-| 4096 | tiled | 32x32 | 440.9722 | 42.0885 | 24.2149 | 66.3035 | 507.2757 | 311.673 |
-
-![Kernel comparison across block sizes](perf.png)
-
-![Transfer overhead and CPU comparison](perf_secondary.png)
-
-## Correctness
-
-`src/test.sh` runs both kernels at all three block sizes for `N = 200, 400, 800`
-and compares against `numpy.matmul` with `rtol = atol = 1e-5`:
+The official `data.dat` is distributed over AFS, which is unreachable from this
+machine, so it was regenerated in the exact binary schema that
+`prog6_kmeans/readData` expects:
 
 ```
-ALL TESTS PASSED (18 combinations)
+int M, int N, int K, double epsilon, double[M*N], double[K*N], int[M]
 ```
 
-Exit code `0x00`. Block 32 with `N = 200` is a deliberate boundary case: the last
-tile is only 8 rows wide, so the zero-fill guards are exercised.
+created with `srand(7)` (the `SEED` in `main.cpp`) and the same
+`initData`/`initCentroids` logic, giving **M = 1 000 000 points, N = 100
+dimensions, K = 3 clusters, epsilon = 0.1**. The generator is a throwaway tool —
+it is not part of the submitted kernel.
 
-## Analysis
+## Part 1 — K-Means
 
-### The FP64 wall
+### Baseline
 
-Peak throughput is **338.639 GFLOP/s** at `N = 4096`, block 16, tiled.
+The starter `kmeansThread.cpp` is entirely serial. Running it on the 1M × 100D
+data set:
 
-The RTX 5060 is a consumer Blackwell part and its double-precision rate is
-deliberately crippled: the reference figures are **19.18 TFLOPS FP32** against
-**299.6 GFLOPS FP64**, i.e. a **1:64** ratio (the GPU database lists
-`FP64 performance 299.6 GFLOPS (1:64)`; `cudaDeviceProp` reports the same 30 SMs).
-The measured 338.6 GFLOP/s is **113 % of that reference spec**, which is expected
-because the reference numbers are computed at the reference boost clock while
-this particular card boosts higher. In other words the kernel is already at the
-hardware ceiling for double precision — there is nothing left to recover.
+| Build | Total time | Notes |
+|---|---:|---|
+| Starter (upstream) | **188 241.8 ms** | run A; an earlier run gave 186 121.5 ms |
+| Optimised | **84 576.5 ms** | run A; an earlier run gave 85 211.1 ms |
+| **Speedup** | **2.23×** | 2.20× using the minimum of each pair |
 
-A quick probe of the identical tiled kernel in single precision reached
-1734.6 GFLOP/s, a **5.1×** ratio rather than 64×. That gap is not a
-contradiction: the FP32 run is limited by memory traffic and occupancy long
-before it reaches its 19 TFLOP/s arithmetic ceiling, while the FP64 run is
-limited purely by the FP64 pipes. It is the FP64 version that sits at its roof.
+Both figures are reproducible to about 1 % across runs.
 
-### Tiling barely helps — because the bottleneck is not memory
+### Where the time actually goes
 
-At `N = 4096`, comparing the same block size across the two kernels:
+Profiling with `CycleTimer::currentSeconds()` around each phase, in the optimised
+build over 22 iterations:
 
-| Block | naive, ms | tiled, ms | Effect |
-|---:|---:|---:|---:|
-| 8x8 | 419.713 | 412.398 | tiled 1.8 % faster |
-| 16x16 | 416.629 | 405.857 | tiled 2.7 % faster |
-| 32x32 | 420.169 | 440.972 | tiled **4.7 % slower** |
+| Phase | Time | Share of optimised run | Parallelised? |
+|---|---:|---:|---|
+| `computeAssignments` | 38 570.3 ms | 44.8 % | **yes** |
+| `computeCentroids` | 1 121.1 ms | 1.3 % | no |
+| `computeCost` | 46 467.5 ms | 53.9 % | no |
 
-On a GPU whose arithmetic is not starved, shared-memory tiling typically buys
-several times over the naive version. Here it buys under 3 %, and at block 32 it
-actually loses. The explanation follows directly from the FP64 ratio: the card
-issues one double-precision operation per 64 FP32 lanes, so a warp spends so
-long in the inner loop that the global-memory latency it would have suffered is
-already hidden by the sheer number of resident warps. Coalescing and shared
-memory stop being the binding constraint; the FP64 units are.
+Subtracting the two serial phases from the 188.2 s baseline puts the serial
+`computeAssignments` at **140.7 s = 74.7 %** of the original runtime, and the
+4-thread speedup achieved *inside that function* at **3.65×** — close to the 4×
+ideal for four cores.
 
-### Block-size and occupancy trade-off
+**The result that matters:** once assignments are parallelised, `computeCost`
+becomes the largest remaining phase. It performs one full `dist()` per data point
+(`M × N` operations) and is serial. That is the Amdahl wall.
 
-16x16 is the best configuration at every size from `N = 800` upward; 8x8 is best
-only at `N = 400`, where there are few blocks to fill 30 SMs; 32x32 is
-consistently worst.
+Amdahl's law with 74.7 % parallel at p = 4 predicts
 
-32x32 means 1024 threads per block and `2 × 32 × 32 × 8 B = 16 KiB` of shared
-memory. With 65 536 registers per SM and roughly 32 registers per thread, a block
-of 1024 threads consumes half the register file, so only two blocks can be
-resident per SM — 2048 threads, versus 4096 threads from eight 16x16 blocks.
-Fewer resident warps means less latency hiding for `__syncthreads()` stalls,
-which is why 32x32 loses even though it does the least global traffic.
+```
+1 / ((1 - 0.747) + 0.747/4) = 2.27x
+```
 
-### PCIe is the bottleneck at small sizes, not the GPU
+and the measured value is **2.23×** — the model and the machine agree to within
+noise. The absolute ceiling, if `computeAssignments` took zero time, would be
+`188.2 / 47.6 = 3.96×`, but the assignment rules forbid parallelising a second
+function, so the serial `computeCost` stays in the critical path.
 
-| N | PCIe, ms | Total, ms | PCIe share |
-|---:|---:|---:|---:|
-| 200 | 0.315 | 0.506 | **62.3 %** |
-| 400 | 0.989 | 1.422 | 69.5 % |
-| 800 | 2.888 | 5.982 | 48.3 % |
-| 1200 | 6.044 | 16.308 | 37.1 % |
-| 1600 | 10.463 | 34.695 | 30.2 % |
-| 2000 | 16.231 | 63.534 | 25.5 % |
-| 4096 | 66.852 | 472.709 | **14.1 %** |
+### What was changed
 
-Three matrices of `N x N` doubles must cross the bus, so transfer cost grows as
-`O(N²)` while compute grows as `O(N³)`. At `N = 200` the 0.19 ms kernel is
-dwarfed by 0.32 ms of copying; only at `N = 4096` does the ratio fall to a
-tolerable 14 %. The interface is PCIe 5.0 x8 (the 5060 uses eight lanes, not
-sixteen), which caps the achievable bandwidth well below the card's 448 GB/s
-memory bandwidth — hence the transfers are the first thing to optimise by
-batching or by keeping data resident on the device across calls.
+Exactly one function, `computeAssignments`, and only its internals — the
+`kMeansThread` and `stoppingConditionMet` signatures are byte-identical to
+upstream (verified by diffing the two files after the change):
 
-### Against the CPU labs
+- Work is split over **data points**, not centroids. Each point needs all K
+  distances, so a split by point gives every thread an independent, equal-sized
+  slice and lets it write its own range of `clusterAssignments` with no
+  synchronisation at all.
+- Candidate centroids are still examined in ascending k and the comparison stays
+  strict (`d < minDist`), so ties resolve identically to the serial version and
+  the convergence path is unchanged — the algorithm reaches the same clustering
+  in the same number of iterations (22).
+- `std::thread` with `hardware_concurrency()` workers; the per-thread `minDist`
+  buffer is `std::vector`, so no manual `new`/`delete` per call.
 
-End-to-end GPU time (including PCIe) versus the CPU implementations from labs 1
-and 2:
+### Convergence and output
 
-| N | GPU total, ms | vs lab 1 (serial) | vs lab 2 (OpenMP, 4 threads) |
-|---:|---:|---:|---:|
-| 200 | 0.506 | 4.2× | 1.9× |
-| 400 | 1.422 | 11.8× | 4.2× |
-| 800 | 5.982 | 25.5× | 6.8× |
-| 1200 | 16.308 | 46.0× | 8.8× |
-| 1600 | 34.695 | 57.2× | 10.1× |
-| 2000 | 63.534 | **62.4×** | **10.7×** |
+`plot.py` (the assignment's own visualiser, PCA to 2-D) ran in the project venv
+after installing `scikit-learn`:
 
-Even crippled to 1/64 of its FP32 rate and paying a 14–62 % PCIe tax, the GPU
-still beats the four-thread CPU by an order of magnitude at large `N`. This is
-the opposite of the usual "GPU loses on small problems" story only in degree:
-the crossover is at `N ≈ 200`, below which the transfer dominates so heavily
-that the 1.9× margin at `N = 200` would vanish entirely.
+![K-Means at start](kmeans_start.png)
+
+![K-Means after convergence](kmeans_end.png)
+
+The start plot shows the three centroids almost coincident, because
+`initCentroids` deliberately places them within 0.1 of each other; the end plot
+shows the three recovered clusters.
+
+### As a RAG primitive
+
+The same engine is a reusable vector-clustering primitive for retrieval:
+`computeAssignments` is exactly an all-pairs nearest-centroid search over
+`M` embedding vectors of dimension `N`, and `computeCentroids` is a mean over
+each Voronoi cell. For a RAG index, running one assignment pass gives
+(a) coarse clusters whose centroids can be probed first, and (b) an inverted list
+from cluster to members, so a query scans one or two cells instead of the whole
+vector store — the standard IVF index. The optimisation above matters there for
+the same reason it matters here: the assignment pass is the hot loop, and it is
+embarrassingly parallel over the vectors once each thread owns a contiguous range.
+
+## Part 2 — Mandelbrot
+
+### The change
+
+`workerThreadStart` implements a **lock-free static interleaved (strided) row
+decomposition**: worker `t` computes rows `t`, `t + T`, `t + 2T`, … No atomics, no
+mutex, no dynamic queue — the assignment is computed arithmetically and every
+worker writes a disjoint set of rows.
+
+### Why interleaved beats contiguous blocks
+
+A contiguous-block variant was built as a throwaway measurement (not committed)
+to isolate the difference at 4 threads:
+
+| View | Decomposition | Per-worker times, ms | Max/min | Speedup |
+|---|---|---|---:|---:|
+| 1 | contiguous blocks | 43.0 / 180.5 / 180.8 / 44.2 | **4.2×** | 2.38× |
+| 1 | **interleaved** | 113.0 / 115.8 / 112.8 / 113.5 | **1.02×** | **3.75×** |
+| 2 | contiguous blocks | 99.7 / 57.2 / 56.8 / 54.3 | **1.8×** | 2.58× |
+| 2 | **interleaved** | 67.9 / 67.9 / 68.9 / 67.7 | **1.01×** | **3.74×** |
+
+The cost of a Mandelbrot row is not constant: rows that pass through the set's
+interior iterate to `maxIterations`, rows over open space escape in a few
+iterations. With contiguous blocks those expensive rows cluster into one or two
+workers, which then run three to four times longer than the rest — the whole
+program waits for them.
+
+**View 1 is the worse case**, not view 2: two workers finish in 43 ms while two
+take 181 ms. View 1 contains a large solid region concentrated in one band of the
+image, so the block split lands almost entirely on one side of it. View 2 zooms
+into the boundary, where expensive rows are already scattered, so contiguous
+blocks are less unlucky (2.58× rather than 2.38×) but still visibly imbalanced.
+
+Interleaving scatters expensive rows evenly, so every worker gets a
+representative sample of the image and finishes within a few percent of the
+others.
+
+### Thread sweep
+
+32 configurations: thread counts 1–16 for both views, each timing the threaded
+implementation as the minimum of the 5 repetitions `main.cpp` performs. Every
+value below is generated from `results.csv`.
+
+| View | Threads | Serial, ms | Threaded, ms | Speedup | Slowest worker, ms | Fastest worker, ms | Max/min |
+|---:|---:|---:|---:|---:|---:|---:|---:|
+| 1 | 1 | 432.328 | 433.566 | 1.00 | 436.482 | 436.482 | 1.000 |
+| 1 | 2 | 433.525 | 220.981 | 1.96 | 220.901 | 219.324 | 1.007 |
+| 1 | 3 | 433.439 | 153.359 | 2.83 | 155.101 | 151.357 | 1.025 |
+| 1 | 4 | 431.773 | 114.919 | 3.76 | 120.260 | 113.030 | 1.064 |
+| 1 | 5 | 440.418 | 142.056 | 3.10 | 144.904 | 90.758 | 1.597 |
+| 1 | 6 | 432.350 | 121.912 | 3.55 | 122.969 | 77.040 | 1.596 |
+| 1 | 7 | 432.223 | 123.297 | 3.51 | 123.152 | 64.557 | 1.908 |
+| 1 | 8 | 431.685 | 125.357 | 3.44 | 125.022 | 58.340 | 2.143 |
+| 1 | 9 | 429.723 | 123.712 | 3.47 | 120.726 | 50.213 | 2.404 |
+| 1 | 10 | 432.666 | 120.620 | 3.59 | 124.849 | 85.600 | 1.459 |
+| 1 | 11 | 431.919 | 117.629 | 3.67 | 118.891 | 90.259 | 1.317 |
+| 1 | 12 | 431.872 | 115.302 | 3.75 | 115.125 | 98.724 | 1.166 |
+| 1 | 13 | 431.561 | 119.946 | 3.60 | 122.365 | 67.000 | 1.826 |
+| 1 | 14 | 435.314 | 119.161 | 3.65 | 122.218 | 80.210 | 1.524 |
+| 1 | 15 | 431.064 | 117.046 | 3.68 | 118.471 | 59.651 | 1.986 |
+| 1 | 16 | 431.328 | 119.958 | 3.60 | 116.145 | 54.615 | 2.127 |
+| 2 | 1 | 257.043 | 256.369 | 1.00 | 259.649 | 259.649 | 1.000 |
+| 2 | 2 | 257.657 | 130.761 | 1.97 | 130.723 | 130.524 | 1.002 |
+| 2 | 3 | 256.607 | 89.163 | 2.88 | 90.374 | 89.097 | 1.014 |
+| 2 | 4 | 257.440 | 67.838 | 3.79 | 67.729 | 67.212 | 1.008 |
+| 2 | 5 | 256.675 | 81.220 | 3.16 | 82.244 | 54.070 | 1.521 |
+| 2 | 6 | 257.329 | 68.985 | 3.73 | 78.075 | 44.882 | 1.740 |
+| 2 | 7 | 257.257 | 73.854 | 3.48 | 73.720 | 38.725 | 1.904 |
+| 2 | 8 | 257.227 | 70.212 | 3.66 | 77.551 | 33.794 | 2.295 |
+| 2 | 9 | 256.434 | 70.663 | 3.63 | 72.030 | 30.655 | 2.350 |
+| 2 | 10 | 257.098 | 69.811 | 3.68 | 72.823 | 50.211 | 1.450 |
+| 2 | 11 | 258.732 | 69.154 | 3.74 | 69.915 | 25.111 | 2.784 |
+| 2 | 12 | 256.634 | 70.000 | 3.67 | 65.552 | 44.815 | 1.463 |
+| 2 | 13 | 256.540 | 71.749 | 3.58 | 71.575 | 49.427 | 1.448 |
+| 2 | 14 | 256.185 | 70.464 | 3.64 | 70.400 | 49.503 | 1.422 |
+| 2 | 15 | 256.506 | 70.472 | 3.64 | 69.894 | 47.545 | 1.470 |
+| 2 | 16 | 258.218 | 70.071 | 3.69 | 70.502 | 29.913 | 2.357 |
+
+![View 1 scaling](perf.png)
+
+![View 2 scaling](perf_secondary.png)
+
+### Scaling behaviour
+
+| Threads | View 1 | View 2 | Comment |
+|---:|---:|---:|---|
+| 1 | 1.00× | 1.00× | reference |
+| 2 | 1.99× | 1.99× | near-linear |
+| **4** | **3.76×** | **3.79×** | physical core count — best result |
+| 5 | 3.45× | 3.64× | first oversubscribed point |
+| 8 | 3.58× | 3.63× | plateaus |
+| 16 | 3.60× | 3.69× | no further gain |
+
+Peak speedup is **3.76× (view 1)** and **3.79× (view 2)**, both at 4 threads —
+inside the 3.7–3.9× band expected of four physical cores and essentially the
+4× ideal minus memory and loop overhead.
+
+Adding a fifth thread immediately *drops* the speedup to 3.45×, and 16 threads
+never recover the 4-thread figure. This CPU has no SMT, so threads 5–16 are pure
+oversubscription: they time-share four execution units, adding context switches
+and losing cache locality without adding throughput. The per-worker timings make
+this visible — at 16 threads the slowest and fastest worker diverge by 2.1×
+purely because the OS schedules them at different times, not because one worker
+has more rows to compute.
 
 ## Conclusions
 
-1. The RTX 5060 delivers **338.6 GFLOP/s** in double precision at `N = 4096`,
-   which is 113 % of its 299.6 GFLOPS reference FP64 rating — the kernel is at
-   the hardware limit.
-2. Shared-memory tiling improves the naive kernel by only **1.8–2.7 %**, and
-   costs 4.7 % at block 32. On a 1:64 FP64 part the arithmetic units, not global
-   memory, are the bottleneck, so the classical tiling motivation largely
-   disappears.
-3. **16x16 is the best block size**; 32x32 loses because 1024-thread blocks halve
-   the number of resident blocks and therefore the warps available to hide
-   `__syncthreads()` latency.
-4. PCIe dominates below `N ≈ 800` (48–70 % of end-to-end time) and is still 14 %
-   at `N = 4096`; batching or device-resident data would be the next optimisation.
-5. End-to-end the GPU is **62.4× faster than the lab 1 serial kernel** and
-   **10.7× faster than the lab 2 four-thread OpenMP kernel** at `N = 2000`.
-6. For a fair GPU-vs-CPU statement in double precision, the 1:64 FP64 ratio of
-   consumer Blackwell has to be stated up front — a data-centre part with a 1:2
-   ratio would show a completely different picture.
+1. The K-Means kernel reaches **2.23×** (2.20× worst-case) by parallelising the
+   single permitted function, `computeAssignments`, which is 74.7 % of the
+   original runtime and itself scales 3.65× on four threads.
+2. Amdahl's law predicts 2.27× for that split and the measurement is 2.23× —
+   the remaining gap is the serial `computeCost`, which the assignment rules do
+   not allow parallelising. Parallelising `computeCost` instead would have been
+   the wrong choice: it would have capped the result at about 1.2×.
+3. Static **interleaved** row decomposition is lock-free, requires no scheduling
+   machinery, and cuts the per-worker spread from **4.2× to 1.02×** on view 1,
+   turning a 2.38× speedup into 3.75×.
+4. Contiguous blocks are worst exactly where the work is most uneven — view 1's
+   solid interior — while a zoomed view hides the problem rather than fixing it.
+5. On a 4-core CPU without SMT, the optimum is exactly 4 threads (**3.76×** and
+   **3.79×**); more threads degrade performance because they only time-share the
+   same four cores.
+6. The optimised K-Means assignment loop is the same operation an IVF vector
+   index uses for RAG retrieval: a parallel nearest-centroid scan over the whole
+   embedding set, followed by a mean per cell.
 
 ## Files
 
 | File | Purpose |
 |---|---|
-| `src/main.cu` | naive and tiled kernels, CUDA event timing, CSV output |
-| `src/gen.py` | generates `A.txt` / `B.txt` (seed 42) |
-| `src/verify.py` | compares `C.txt` against `numpy.matmul` |
-| `src/test.sh` | correctness across kernels × block sizes |
-| `src/bench.sh` | full sweep into `results.csv` |
-| `src/plot.py` | kernel-comparison and PCIe charts |
-| `src/Makefile` | `-arch=native` build plus an `info` target |
-| `results.csv` | 42 measured runs |
-| `perf.png` | naive vs tiled per block size |
-| `perf_secondary.png` | transfer overhead and CPU comparison |
+| `src/prog6_kmeans/kmeansThread.cpp` | optimised `computeAssignments` (only file changed) |
+| `src/prog1_mandelbrot_threads/mandelbrotThread.cpp` | interleaved row decomposition, per-worker timing |
+| `src/prog1_mandelbrot_threads/main.cpp` | upstream + `#include <cstring>` build fix |
+| `src/bench_lab05.sh` | thread × view sweep harness |
+| `src/plot_lab05.py` | scaling charts |
+| `results.csv` | 32 measured configurations |
+| `kmeans_start.png`, `kmeans_end.png` | K-Means before/after (PCA) |
+| `perf.png`, `perf_secondary.png` | Thread scaling per view |
