@@ -10,13 +10,32 @@ Course: *Parallel Programming*
 
 ## Labs
 
-| # | Topic | Technology | Deadline | Report |
+Every lab writes the same canonical files — `REPORT.md`, `results.csv`,
+`perf*.png` and `src/` — so the repository root always describes the *current*
+lab and the earlier ones live in Git history. The links below are pinned to each
+lab's final commit.
+
+| # | Topic | Technology | Deadline | Artifacts |
 |---|---|---|---|---|
-| 1 | Square matrix multiplication, serial baseline | `i-k-j` cache-friendly loops | 2026-10-05 | [lab01.md](lab01.md) |
-| 2 | Same kernel across threads | OpenMP + 64-element tiling | 2026-10-15 | [lab02.md](lab02.md) |
-| 3 | Same kernel across nodes | MPI on "Sergey Korolev" | 2026-11-10 | [lab03.md](lab03.md) |
-| 4 | Same kernel on GPU | CUDA on RTX 5060 (`sm_120`) | 2026-12-02 | [lab04.md](lab04.md) |
-| 5 | Stanford CS149 `asst1` | `std::thread` K-Means + Mandelbrot | 2026-12-15 | [lab05.md](lab05.md) |
+| 1 | Serial matrix multiplication, automated verification | `i-k-j` CPU baseline | 2026-10-05 | [report](https://github.com/DanielWhy7/parallerlabs/blob/da1ad6baf61983ea982f3c1e06cdbbdc3e7feb917e671a622e1a2882b64abc29/REPORT.md) · [src](https://github.com/DanielWhy7/parallerlabs/tree/da1ad6baf61983ea982f3c1e06cdbbdc3e7feb917e671a622e1a2882b64abc29/src) · [data](https://github.com/DanielWhy7/parallerlabs/blob/da1ad6baf61983ea982f3c1e06cdbbdc3e7feb917e671a622e1a2882b64abc29/results.csv) |
+| 2 | OpenMP parallelisation, thread and size sweep | OpenMP + cache tiling | 2026-10-15 | [report](https://github.com/DanielWhy7/parallerlabs/blob/999e60be5a296c78214abe3adff18a56c034659bbc6b747ca5787ae2b20106d8/REPORT.md) · [src](https://github.com/DanielWhy7/parallerlabs/tree/999e60be5a296c78214abe3adff18a56c034659bbc6b747ca5787ae2b20106d8/src) · [data](https://github.com/DanielWhy7/parallerlabs/blob/999e60be5a296c78214abe3adff18a56c034659bbc6b747ca5787ae2b20106d8/results.csv) |
+| 3 | MPI parallelisation on Sergey Korolev | MPI, 1–32 ranks | 2026-11-10 | [report](https://github.com/DanielWhy7/parallerlabs/blob/b7376681a2b83803e654ab7a16e03c6bb11c3e132e51b142a569b9d65f30f4b4/REPORT.md) · [src](https://github.com/DanielWhy7/parallerlabs/tree/b7376681a2b83803e654ab7a16e03c6bb11c3e132e51b142a569b9d65f30f4b4/src) · [data](https://github.com/DanielWhy7/parallerlabs/blob/b7376681a2b83803e654ab7a16e03c6bb11c3e132e51b142a569b9d65f30f4b4/results.csv) |
+| 4 | CUDA GPU parallelisation, grid/block sweep | CUDA, RTX 5060 | 2026-12-02 | [report](https://github.com/DanielWhy7/parallerlabs/blob/40aae18a3c81a1d09fc34224b067c7e460b85d041ea0feeee0bc3ddc8fae38b4/REPORT.md) · [src](https://github.com/DanielWhy7/parallerlabs/tree/40aae18a3c81a1d09fc34224b067c7e460b85d041ea0feeee0bc3ddc8fae38b4/src) · [data](https://github.com/DanielWhy7/parallerlabs/blob/40aae18a3c81a1d09fc34224b067c7e460b85d041ea0feeee0bc3ddc8fae38b4/results.csv) |
+| 5 | Stanford CS149 `asst1` | `std::thread` K-Means + Mandelbrot | 2026-12-15 | [report](https://github.com/DanielWhy7/parallerlabs/blob/13dca3d4fd3e367984253aa000ceffc243b53635c9403fee1e46f4bb75619bd6/REPORT.md) · [src](https://github.com/DanielWhy7/parallerlabs/tree/13dca3d4fd3e367984253aa000ceffc243b53635c9403fee1e46f4bb75619bd6/src) · [data](https://github.com/DanielWhy7/parallerlabs/blob/13dca3d4fd3e367984253aa000ceffc243b53635c9403fee1e46f4bb75619bd6/results.csv) |
+
+## Inspecting a past lab
+
+Each lab is also tagged, so the whole tree of that lab can be checked out
+directly:
+
+```bash
+git checkout lab01          # or lab02 … lab05
+git show da1ad6baf619:REPORT.md     # a single report without switching
+git show lab03:results.csv              # that lab's raw measurements
+```
+
+Tags point at the commit that finalised each lab, which is exactly the state the
+links in the table above resolve to.
 
 ## Results at a glance
 
@@ -37,74 +56,21 @@ on four threads (Amdahl-limited to ~2.24× because only one function may be
 parallelised), and Mandelbrot hits **3.76× / 3.79×** at 4 threads on both views
 with a lock-free interleaved row decomposition.
 
-## What each lab established
-
-**Lab 1 — serial baseline.** The `i-k-j` loop order keeps the working rows of
-`B` and `C` in cache. It plateaus at 7.62 GFLOP/s while the working set fits in
-L3, then falls 47 % once `A + B + C` exceeds the 6 MiB cache. This failure mode
-is what lab 2 fixes.
-
-**Lab 2 — OpenMP.** 64-element tiling plus `collapse(2)` over `(i, j)` blocks
-gives a race-free kernel with enough tasks to fill four threads. Tiling alone is
-worth 1.78× at N = 2000 on a single thread; with 4 threads the total is 5.83×.
-Scaling stops dead at 4 cores — this CPU has no SMT, so 8 and 16 threads only add
-scheduling overhead (up to 1.43× slower at N = 200).
-
-**Lab 3 — MPI on the cluster.** Row-wise decomposition with `MPI_Bcast` for `B`
-and `MPI_Scatterv`/`Gatherv` for `A`, which handles non-divisible `N` (the naive
-`MPI_Scatter` version aborts at N = 200 on 16 ranks). On "Sergey Korolev"
-(SLURM 20.11.9, Intel MPI 5.1.3, 2× Xeon X5647, 4X QDR InfiniBand) 32 ranks reach
-16.51× and 34.08 GFLOP/s. Efficiency is a function of problem size, not rank
-count: the collectives cost a fixed 1–67 ms while compute falls as 1/p, so 84.7 %
-of runtime is communication at N = 200 versus 14.2 % at N = 2000.
-
-**Lab 4 — CUDA on the RTX 5060.** 338.64 GFLOP/s, which is **113 % of the card's
-299.6 GFLOPS reference FP64 rating** — the kernel is at the hardware ceiling.
-Shared-memory tiling buys only 1.8–2.7 % over the naive kernel because consumer
-Blackwell runs double precision at **1:64** of FP32, making the arithmetic units
-rather than memory the bottleneck. PCIe transfer is 62 % of end-to-end time at
-N = 200 and 14 % at N = 4096.
-
-**Lab 5 — CS149.** Two programs from the Stanford assignment. K-Means:
-parallelising `computeAssignments` (74.7 % of runtime, itself 3.65× on four
-threads) yields 2.23×, matching Amdahl's 2.24× prediction. Mandelbrot: static
-interleaved row decomposition cuts the per-worker spread from 4.2× to 1.02× and
-lifts view 1 from 2.38× to 3.76×, with peak scaling at exactly four threads.
-
-## Quick start
-
-Each lab's report contains its own build and run instructions. The active
-implementation always lives in `src/`:
-
-```bash
-cd src
-make                      # lab 5: builds the CS149 programs per subdirectory
-```
-
-For the earlier labs, check out the commit range of that lab:
-
-```bash
-git log --follow src/                       # each stage of the evolution
-git show <lab-3-merge>:src/main.cpp         # the MPI implementation, for example
-```
-
 ## Repository layout
 
 ```
-LAB.md                    course assignment (translated)
-README.md                 this file
-lab01.md … lab05.md       one report per lab
-lab05_results.csv         lab 5 measurements (view x thread x per-worker)
-lab0X_results.csv         each lab's raw measurements
-lab0X_*.png               charts for each lab
-src/                      active implementation (currently CS149 asst1)
+LAB.md        course assignment (translated)
+README.md     this file
+REPORT.md     report of the lab currently in src/  (lab 5 at HEAD)
+results.csv   that lab's raw measurements
+perf.png      primary chart of that lab
+src/          that lab's implementation
 ```
 
-Reports and measurements sit flat at the top level, one `<lab>_*` file set per
-lab. `src/` holds only the current lab: earlier implementations remain reachable
-through Git history rather than living in parallel directories, so the
-progression from serial to OpenMP to MPI to CUDA to the CS149 programs is
-visible in `git log --follow` on the same paths.
+`src/` holds only the current lab. Earlier implementations remain reachable
+through Git history and the tags above, so the progression from serial to
+OpenMP to MPI to CUDA to CS149 is visible in `git log --follow` on the same
+paths.
 
 ## Conventions
 
