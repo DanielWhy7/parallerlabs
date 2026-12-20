@@ -1,6 +1,13 @@
 # Build artifacts
 matmul
 lab01_serial/matmul
+src/prog6_kmeans/kmeans
+src/prog1_mandelbrot_threads/mandelbrot
+src/**/objs/
+start.log
+end.log
+start.png
+end.png
 *.o
 *.out
 *.exe
