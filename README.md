@@ -80,11 +80,29 @@ on four threads (Amdahl-limited to ~2.24× because only one function may be
 parallelised), and Mandelbrot hits **3.76× / 3.79×** at 4 threads on both views
 with a lock-free interleaved row decomposition.
 
+## Applied to AI agents (`soul.md` & procedural avatar)
+
+The primitives from lab 0x05 are not only coursework — they run the agents this
+repository is maintained with.
+
+- [`soul.md`](soul.md) — the AETHERIUM / Space Valkyrie 3 (`0x00`) persona. Each of
+  its five laws is a lesson a lab paid for in measured milliseconds: cache
+  locality (0x01), lock-free interleaved scheduling (0x05), surface-to-volume
+  awareness (0x03), Amdahl's ceiling (0x05) and the FP64 1:64 ratio (0x04).
+- [`src/generate_avatar.py`](src/generate_avatar.py) — renders the agent avatar
+  from the same two primitives: Mandelbrot escape-time iteration for structure,
+  K-Means centroid quantisation for the eight-colour palette. Deterministic:
+  same seed, same bytes.
+
+![AETHERIUM agent avatar](agent_avatar.png)
+
 ## Repository layout
 
 ```
 LAB.md        course assignment (translated)
 README.md     this file
+soul.md       AETHERIUM agent persona, derived from the five labs
+agent_avatar.png  procedurally generated agent avatar (lab 0x05 primitives)
 REPORT.md     report of the lab currently in src/  (lab 5 at HEAD)
 results.csv   that lab's raw measurements
 perf.png      primary chart of that lab
