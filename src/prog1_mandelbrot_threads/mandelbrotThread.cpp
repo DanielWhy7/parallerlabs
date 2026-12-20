@@ -68,6 +68,15 @@ void mandelbrotThread(
 {
     static constexpr int MAX_THREADS = 32;
 
+    // Both ends must be checked. With numThreads < 1 the initialisation loop
+    // below never runs, so args[0] stays uninitialised and the main thread
+    // immediately dereferences garbage: `mandelbrot -t 0` used to dump core.
+    if (numThreads < 1)
+    {
+        fprintf(stderr, "Error: threads must be >= 1\n");
+        exit(1);
+    }
+
     if (numThreads > MAX_THREADS)
     {
         fprintf(stderr, "Error: Max allowed threads is %d\n", MAX_THREADS);
